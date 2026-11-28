@@ -1448,6 +1448,47 @@ class ControllerTest(Base):
         self.addCleanup(server.shutdown)
         return gg.Controller(f"http://127.0.0.1:{server.server_address[1]}", None)
 
+    def test_the_controller_feed_is_asked_for_gzip(self) -> None:
+        # 2026-11-28: cmux-lawrence's controller sent 17 MB/s of feed answers over the tailnet (180 /v1/github/events
+        # reads a second), all uncompressed because this client never asked; the controller gzips on request (10 s of
+        # the feed: 202,466 B plain, 15,919 B gzip). That load kept its tailscaled at 100-195% CPU, with "No buffer
+        # space available" on the tun and 5-33% loss to every AWS Mac. Each read now asks for gzip and inflates the
+        # answer, bounded by MAX_BODY like a plain one.
+        import gzip
+        import http.server
+        seen: list[str | None] = []
+        doc = {"cursor": 7, "more": False, "suites": [], "comments": [], "receiver_last_delivery": "x",
+               "runs": [{"id": i, "name": "build" * 20} for i in range(200)]}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                seen.append(self.headers.get("Accept-Encoding"))
+                body = json.dumps(doc).encode()
+                gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
+                if gz:
+                    body = gzip.compress(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if gz:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        ctl = gg.Controller(f"http://127.0.0.1:{server.server_address[1]}", None)
+        self.assertEqual(ctl.events(3), doc)
+        self.assertEqual(seen, ["gzip"])
+        bomb = gzip.compress(b" " * (gg.MAX_BODY + 1))  # an answer that inflates past the cap is refused
+        with self.assertRaises(gg.WatchError):
+            gg.controller_body(io.BytesIO(bomb), "gzip")
+
     def test_an_unreachable_controller_fails_at_the_connect_deadline(self) -> None:
         # The original point of one 3 s timeout: a tick must not stall on a controller that is not there. Splitting
         # it kept that in CONTROLLER_CONNECT_TIMEOUT, and this holds the line: a connect that never completes costs

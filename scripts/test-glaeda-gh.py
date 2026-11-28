@@ -39350,6 +39350,11 @@ class LandTest(Base):
         host = mock.patch.object(gg, "policy_host", lambda: "host")
         host.start()
         self.addCleanup(host.stop)
+        # these rows' timings (resend, give-up, stalled) are the far host's merge-train ones: the 1 h judgment bound
+        # (LAND_FORWARD_JUDGMENT_BOUND) has its own test, test_a_judgment_hand_off_is_taken_back_within_its_hour
+        bound = mock.patch.object(gg, "LAND_FORWARD_JUDGMENT_BOUND", gg.LAND_FORWARD_HELD_BOUND)
+        bound.start()
+        self.addCleanup(bound.stop)
         self.pr(LA)
         gg.land_request("land", "o/r#1", [], "host/lane", **({"sha": sha} if sha else {}))
         self.w.answers.append(refusal("unreadable", LA, {"kind": "retry"}, reason=self.UNREAD))
@@ -45953,6 +45958,23 @@ class LandForwardTest(Base):
         self.assertIn("requested", e["stop"]["reason"])
         self.assertIn("16 h bound", e["stop"]["reason"])
         self.assertTrue([c for c in self.w.sent() if "forward_no_outcome" in c[-1]])
+
+    def test_a_judgment_hand_off_is_taken_back_within_its_hour(self):
+        # 2026-11-28: cmux#64596 and #52793 were handed off "unreadable here" (kind judgment): the far queue answered
+        # within a minute, the row stayed forwarded 16 h (LAND_FORWARD_HELD_BOUND). A judgment hand-off has 1 h.
+        self.forwarded_to_executor()
+        self.w.view_head = LA
+        with self.q.lock:
+            e = self.q.entries[self.KEY]
+            e["handedOff"] = {**(e.get("handedOff") or {}), "kind": "judgment"}
+            self.q.save(e)
+        e = self.hold_forwarded_for(gg.LAND_FORWARD_JUDGMENT_BOUND - 600)
+        self.assertNotIn("forwardTakenBack", e)
+        e = self.hold_forwarded_for(600 + gg.LAND_FORWARD_ASK_EVERY + 2)
+        self.assertEqual(e["forwardTakenBack"]["bound"], gg.LAND_FORWARD_JUDGMENT_BOUND)
+        self.assertLess(e["forwardTakenBack"]["held"], gg.LAND_FORWARD_HELD_BOUND / 4)
+        self.assertEqual(self.q.forward_bound_s({"handedOff": {"kind": "judgment"}}), gg.LAND_FORWARD_JUDGMENT_BOUND)
+        self.assertEqual(self.q.forward_bound_s({"handedOff": {"kind": "land"}}), gg.LAND_FORWARD_HELD_BOUND)
 
     def test_a_bound_on_another_utc_day_reads_with_its_date_and_hours_left(self):
         # lane-router, 2026-11-26: "taken back by 10:31:42Z" read at 19:36Z was tomorrow's 10:31, and read as past

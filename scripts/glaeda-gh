@@ -5441,6 +5441,24 @@ def transport_reason(error: BaseException) -> str:
     return name
 
 
+def controller_body(response, encoding: str | None) -> bytes:
+    """A controller answer's body, at most MAX_BODY bytes once inflated. Every Controller read asks for gzip: on
+    2026-11-28 cmux-lawrence's controller sent 17 MB/s of uncompressed feed answers over the tailnet (180
+    /v1/github/events reads a second; 10 s of the feed is 202,466 B plain, 15,919 B gzip), which kept its tailscaled
+    at 100-195% CPU and cost 5-33% loss to every AWS Mac. An answer that inflates past the cap is a WatchError."""
+    raw = response.read(MAX_BODY)
+    if (encoding or "").strip().lower() != "gzip":
+        return raw
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        body = inflate.decompress(raw, MAX_BODY + 1)
+    except zlib.error as error:
+        raise WatchError(f"controller: bad gzip body: {error}") from None
+    if len(body) > MAX_BODY or inflate.unconsumed_tail:
+        raise WatchError(f"controller: answer over {MAX_BODY} bytes once inflated")
+    return body
+
+
 class Controller:
     """The build controller's GitHub events (cmuxterm-hq#675) over the tailnet: no GitHub quota.
     Without a token it answers for public repositories only."""
@@ -5467,6 +5485,7 @@ class Controller:
     def get(self, path: str, timeout: float | None = None) -> dict:
         """One JSON answer. Raises NoReceiver (404, 503) or WatchError."""
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        headers["Accept-Encoding"] = "gzip"  # controller_body: the feed is about 13x smaller gzipped
         request = urllib.request.Request(self.base + path, headers=headers)
         try:
             read = CONTROLLER_READ_TIMEOUT if timeout is None else timeout
@@ -5482,7 +5501,7 @@ class Controller:
             CONTROLLER_CONNECT_DEADLINE.seconds = min(CONTROLLER_CONNECT_TIMEOUT, left)
             try:
                 with hard_deadline(deadline), CONTROLLER_OPENER.open(request, timeout=read) as response:
-                    doc = json.loads(response.read(MAX_BODY))
+                    doc = json.loads(controller_body(response, (getattr(response, "headers", None) or {}).get("Content-Encoding")))
             finally:
                 CONTROLLER_CONNECT_DEADLINE.seconds = None
         except urllib.error.HTTPError as error:

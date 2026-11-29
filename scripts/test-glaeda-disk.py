@@ -1425,6 +1425,29 @@ class GlaedaDiskTest(unittest.TestCase):
                 if d.exists():
                     real(d, 0o700)
 
+    def test_one_stuck_item_never_stops_the_pass(self) -> None:
+        # The class behind cmux8s (2026-11-29): one item whose delete blocks must not hold evict.lock for the whole
+        # pass. Past ITEM_DEADLINE_S the item is recorded incomplete and the pass goes on to the next one.
+        stuck, other = make(self.root / "stuck", mib=1), make(self.root / "other", mib=1)
+        items = {Path(i.path).name: i for i in gd.survey([self.fam], 24, 0)}
+        receipt = self.root.parent / f"{self.root.name}-receipt.jsonl"
+        self.addCleanup(lambda: receipt.unlink(missing_ok=True))
+        real = gd.remove
+
+        def remove(p, *a, **k):
+            if Path(p).name == "stuck":
+                time.sleep(30)  # a syscall that never returns
+            return real(p, *a, **k)
+        started = time.monotonic()
+        with mock.patch.object(gd, "ITEM_DEADLINE_S", 0.3), mock.patch.object(gd, "remove", side_effect=remove):
+            gd.apply([items["stuck"], items["other"]], {self.fam.id: self.fam}, receipt, None, 24)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue(stuck.exists())
+        self.assertFalse(other.exists())
+        outcomes = {Path(json.loads(l)["path"]).name: json.loads(l)["outcome"] for l in receipt.read_text().splitlines()}
+        self.assertEqual(outcomes, {"stuck": "incomplete:ItemDeadlineExceeded", "other": "reclaimed"})
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
     def test_known_sizes_are_reused_and_new_items_measured(self) -> None:
         old, new = make(self.root / "old"), make(self.root / "new")
         known = {str(old): 7 * 1024**3}

@@ -1397,6 +1397,34 @@ class GlaedaDiskTest(unittest.TestCase):
             os.chmod(outside, 0o600)
             outside.unlink()
 
+    def test_remove_never_chmods_inside_an_app_bundle(self) -> None:
+        # 2026-11-29 07:49Z cmux8s: a --pressure --apply pass sat 24 min in chmod() on the read-only Contents of a
+        # cp -R copy of a vendor-signed Claude.app (perf-bench rivals-copies, com.apple.macl set). macOS App
+        # Management holds that chmod for a consent no one can give on a headless mini, so the pass held evict.lock
+        # and no eviction ran: 10 GiB free of 460, builds withheld, the host read "idle" to queued builds.
+        tree = self.root / ".glaeda-disk-deleting-claude-r1-1-2"
+        contents = tree / "Claude.app" / "Contents"
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "MacOS" / "Claude").write_text("x")
+        os.chmod(contents / "MacOS", 0o500)
+        os.chmod(contents, 0o500)
+        real, inside = os.chmod, []
+
+        def chmod(p, mode, *a, **k):
+            if any(part.endswith(".app") for part in Path(os.fspath(p)).parts):
+                inside.append(os.fspath(p))
+                raise AssertionError(f"chmod inside an app bundle would block on App Management: {p}")
+            return real(p, mode, *a, **k)
+        try:
+            with mock.patch.object(gd.os, "chmod", side_effect=chmod):
+                with self.assertRaises(OSError):
+                    gd.remove(tree)
+            self.assertEqual(inside, [])
+        finally:
+            for d in (contents, contents / "MacOS"):
+                if d.exists():
+                    real(d, 0o700)
+
     def test_known_sizes_are_reused_and_new_items_measured(self) -> None:
         old, new = make(self.root / "old"), make(self.root / "new")
         known = {str(old): 7 * 1024**3}

@@ -16830,11 +16830,22 @@ def remove(path: Path, after_rename=None, *, boundary_root: Path | None = None) 
 def _chmod_retry(func, p, _exc):  # read-only files in SwiftPM/Xcode checkouts
     rwx = stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR
     parent = os.path.dirname(p)
+    if in_app_bundle(p):
+        # macOS App Management holds a chmod inside an app bundle (a cp -R copy of a vendor-signed app) until someone
+        # consents, which no one does on a headless mini: 2026-11-29 cmux8s sat 24 min in chmod() on a Claude.app copy's
+        # read-only Contents, holding evict.lock, so no eviction ran and the host fell to 10 GiB free. The deletion
+        # fails instead and apply records the item incomplete.
+        raise _exc[1] if isinstance(_exc, tuple) else _exc
     if not os.path.islink(parent):
         os.chmod(parent, rwx)
     if not os.path.islink(p):  # never chmod through a symlink to something outside the tree
         os.chmod(p, rwx)
     func(p)
+
+
+def in_app_bundle(path: str) -> bool:
+    """Whether path is an app bundle (a *.app directory) or lies inside one."""
+    return any(part.endswith(".app") for part in Path(path).parts)
 
 
 def archive_transcript(path: Path) -> Path:

@@ -39363,18 +39363,22 @@ class LandTest(Base):
             self.q.save(e)
         at = float(e["handedOff"]["at"])
         told = len(self.w.sent())
-        while self.t - at < gg.LAND_FORWARD_JUDGMENT_BOUND + 3 * gg.LAND_FORWARD_ASK_EVERY:
-            self.w.outcomes = {"o/r#1": {"state": "waiting", "updated": self.t, "stop": None,
-                                         "judged": {"code": "red_not_excused", "step": "retry", "ok": False,
-                                                    "head": LA[:12], "train": "boarded", "at": self.t}}}
-            self.pr(LA)
-            e = self.tick(120)
+        logged: list[dict] = []
+        with mock.patch.object(gg, "log", logged.append):
+            while self.t - at < gg.LAND_FORWARD_JUDGMENT_BOUND + 3 * gg.LAND_FORWARD_ASK_EVERY:
+                self.w.outcomes = {"o/r#1": {"state": "waiting", "updated": self.t, "stop": None,
+                                             "judged": {"code": "red_not_excused", "step": "retry", "ok": False,
+                                                        "head": LA[:12], "train": "boarded", "at": self.t}}}
+                self.pr(LA)
+                e = self.tick(120)
         self.assertIn("forwardTakenBack", e)
         self.assertEqual(self.quiet_notices(), [])
-        bound = [c for c in self.w.sent()[told:] if "1 h bound" in c[-1]]
-        self.assertEqual(len(bound), 1)
-        self.assertIn("red_not_excused (step retry, merge train boarded)", bound[0][-1])
-        self.assertNotIn("with no verdict", bound[0][-1])
+        # LAND_FORWARD_RELANDED_TELLS: the take-back wakes nobody; its line, with the far host's answer, is logged once
+        self.assertFalse([c for c in self.w.sent()[told:] if "1 h bound" in c[-1]])
+        bound = [d["message"] for d in logged if d.get("event") == "land-notice-quiet" and "1 h bound" in d["message"]]
+        self.assertEqual(len(bound), 1, logged)
+        self.assertIn("red_not_excused (step retry, merge train boarded)", bound[0])
+        self.assertNotIn("with no verdict", bound[0])
 
     def test_a_no_verdict_fyi_with_no_hold_on_record_names_no_last_answer(self):
         self.handed_off()
@@ -46626,9 +46630,8 @@ class LandForwardTest(Base):
         self.assertEqual(len(self.sent_batches), 2)
         self.assertNotEqual(self.sent_batches[-1]["requests"][0]["id"], first)
         self.assertEqual(self.sent_batches[-1]["requests"][0]["sha"], LA)
-        [fyi] = self.w.sent()[told:]
-        self.assertIn("16 h bound", fyi[-1])
-        self.assertEqual(fyi[fyi.index("--class") + 1], "fyi")
+        # LAND_FORWARD_RELANDED_TELLS: the take-back wakes nobody; the queue's next word is its merge or its stop
+        self.assertFalse([c for c in self.w.sent()[told:] if "taken back" in c[-1]])
         self.assertIn("taken back", gg.land_line(e, self.t))
         e = self.hold_forwarded_for(gg.LAND_FORWARD_GIVE_UP / 2)  # the take-back once, not every tick
         self.assertEqual((e["state"], len(self.sent_batches)), ("forwarded", 2))

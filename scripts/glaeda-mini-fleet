@@ -3710,7 +3710,9 @@ def close_drains(drains: dict[str, Any]) -> None:
 
 def close_drain(drains: dict[str, Any], names: list[str]) -> None:
     """Remove the waiter entries of just these hosts (their waiting is over)."""
-    close_drains({h: drains.pop(h) for h in names if h in drains})
+    ending = {h: drains.pop(h) for h in names if h in drains}
+    if ending:
+        close_drains(ending)
 
 
 def gate_hosts(manifest: dict[str, Any], names: list[str], wait: bool = False,
@@ -5059,6 +5061,9 @@ def onboard_run(manifest: dict[str, Any], wanted: list[str] | None, yes: bool, s
     # continues only when its one need is adopting the class receipt (a file write), else it is skipped as held below.
     beside = {h: why for h, why in held.items() if acceptance == "class" and why.startswith(BUSY_HOST_LOCK)}
     held = {h: why for h, why in held.items() if h not in beside}
+    # A skipped host's waiting is over: its waiter entry goes now, not when the whole run ends (the rest of the run
+    # took hours with each skipped Mac claim-paused).
+    close_drain(drains, sorted(held))
     rows.update({h: new_row(manifest, h, f"held: {why}, skipped", step="gate") for h, why in held.items()})
     for name in targets:
         record(name, f"gate: held: {held[name]}, skipped" if name in held else "gate: free; preflight")
@@ -5798,6 +5803,8 @@ def upgrade_run(manifest: dict[str, Any], manifest_path: Path, wanted: list[str]
                           stop_when_free=True)
         free = [h for h in pending if h not in held]
         final = not (waiting and held and free)
+        if final:
+            close_drain(drains, sorted(held))  # skipped for good: no reason to keep it claim-paused
         for name, why in held.items():
             if not waiting and name in chosen.values():
                 raise Failure(f"--seed-per-class {name} is held ({why}); pick another or pass --wait")

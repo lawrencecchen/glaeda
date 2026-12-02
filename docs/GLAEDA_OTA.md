@@ -37,7 +37,7 @@ but still installs through `glaeda-mini-fleet upgrade` (below).
    Only runs on `main` publish or write anything.
 3. **Hosts pull.** `glaeda-update --apply` runs every minute on every host (its `PROBE_EVERY_S`, which
    setup's LaunchAgent reads and a test holds the Linux timer to): a LaunchAgent
-   `com.teamleaderleo.glaeda.update` on macOS, the systemd user timer `glaeda-update.timer` on
+   `com.teamleaderleo.glaeda.update` on macOS, the systemd user timer `cmux-update.timer` (alias `glaeda-update.timer`) on
    Linux, with a fixed per-host offset of up to 30 seconds. A run does the full update every 10
    minutes (`APPLY_EVERY_S`) and, between those, only when the channel changed: it sends one
    anonymous HEAD for `control.json` and one for its ring's file, and github.com's redirect names the
@@ -122,7 +122,7 @@ but still installs through `glaeda-mini-fleet upgrade` (below).
 
    | Unit family | Unit installer / deploy path |
    | --- | --- |
-   | `glaeda-update` LaunchAgent or `glaeda-update.timer`/`.service` | `glaeda-update` (the host's OTA timer and service) |
+   | `glaeda-update` LaunchAgent or `cmux-update.timer`/`.service` (aliases `glaeda-update.*`) | `glaeda-update` (the host's OTA timer and service) |
    | Seed archive LaunchDaemon and seed scripts | `glaeda-seed-archive install --apply`; later bytes for already-installed seed scripts are refreshed by `glaeda-update` |
    | Fleet-CAS store and store-GC LaunchDaemons | The registry's `glaeda-fleet-cas-rollout ... --apply`, which stages the installer and runs `glaeda-fleet-cas` on the store host |
 
@@ -275,9 +275,9 @@ back, pause the rollout (`control.yml`, below).
   not start `release.yml`, and it cannot push commits that change workflow files. The workflow runs
   the checked-out `scripts/glaeda-sync-main` with both write keys, so anyone who can merge to either
   `main` can change the sync logic itself.
-- **Checks in the fork.** `ci.yml` (Verify) runs there on Blacksmith for pull requests and for every
+- **Checks in the fork.** `ci.yml` (Verify) runs there on our `cmux-lane-host-linux` runners (its macOS rows on Blacksmith) for pull requests and for every
   push to `main` that changes more than documentation; here it runs for this repository's own pull requests only, on GitHub-hosted runners
-  (Blacksmith installs on organizations only). Both mains hold the same commits, so the fork's Verify
+  (our runners and Blacksmith serve organizations only). Both mains hold the same commits, so the fork's Verify
   at a commit is its check of record in both repositories, and `glaeda-gh checks teamleaderleo/glaeda
   SHA` reads the fork's checks for that commit too. Opening a pull request in the
   fork keeps its Verify on Blacksmith as well. `release.yml`, `promote.yml` and `control.yml` run only here. The

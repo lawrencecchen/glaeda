@@ -47,6 +47,7 @@ glaeda-gh: one shared GitHub CI watcher for every agent session on this machine.
                                                         version and each PR's state/CI/review; with --since V, the
                                                         events after V (blocks on the local file, no GitHub read)
     glaeda-gh restart [--force]                         restart a down or hung daemon, once for every session
+    glaeda-gh precompile [FILE...]                      cache FILE's code object as a swap's re-exec loads it
     glaeda-gh gh ARG...                                 one `gh` call, brokered: served from the cache when it
                                                         can be, refused when it reads local source through the
                                                         API, otherwise passed to the real gh; an identical
@@ -76,8 +77,12 @@ glaeda-gh: one shared GitHub CI watcher for every agent session on this machine.
                    [--max S] [--json]                             land a PR: the daemon asks land_judge, takes each step it
                                                         names (update-branch, rerun, retarget, review, waits, the
                                                         pinned merge) and tells the requester on a merge or a stop;
-                                                        --sha lands only that head (another stops it: head_moved)
-    glaeda-gh land status [OWNER/REPO#N] [--json]       each entry's state, last step, refusals; the steps per day
+                                                        --sha lands only that head (another stops it: head_moved);
+                                                        it says queued only once its row reads back (here or on the
+                                                        executor), else "NOT queued yet" and exit 9
+    glaeda-gh land status [OWNER/REPO#N] [--json]       each entry's state, last step, refusals; the steps per day;
+                                                        with a PR, exit 1 when it has no row or request: the check a
+                                                        lane runs before it reports "land queued"
     glaeda-gh land cancel OWNER/REPO#N                  stop landing it (a step already started finishes)
 
 Many sessions share one GitHub account and so one REST quota (5000 requests an hour). Each
@@ -301,8 +306,11 @@ GraphQL answering 5xx (or not at all) sends its reads to REST: at once for an en
 split further, and for every entry while GraphQL is out (GQL_DOWN_AFTER, "graphqlDown"). The daemon re-executes itself
 when this file changes, so an update takes effect without a restart.
 
-- `land` is the land queue. A lane says `glaeda-gh land OWNER/REPO#N` once (idempotent per PR: again updates
-  --after and --notify) and the daemon lands it: it asks `land-judge explain R N --sha HEAD --json` at the head the
+- `land` merges now when it can: with --sha, a PR that is open, MERGEABLE, at that head, with its required checks
+  finished and green (a base that requires none: every check), merges in the calling process, in that same call,
+  through the gh-quota shim, and `land` prints its merge commit (LAND_MERGE_NOW_ENV; GLAEDA_LAND_MERGE_NOW=0: off).
+  Only a PR that cannot merge yet goes to the land queue. A lane says `glaeda-gh land OWNER/REPO#N` once (idempotent
+  per PR: again updates --after and --notify) and the daemon lands it: it asks `land-judge explain R N --sha HEAD --json` at the head the
   cache shows, and takes the step the answer's "action" names, from an allowlist, as argv lists, every `gh` through
   the gh-quota shim (~/.local/lib/gh-quota/bin/gh; without it nothing is merged): a pinned squash merge, a pinned
   update-branch, `gh run rerun ID --failed`, a base change, `router-review R N --post` once per head, or a wait on
@@ -363,6 +371,7 @@ import http.client as http_client
 import io
 import ipaddress
 import json
+import marshal
 import math
 import os
 import plistlib
@@ -774,6 +783,12 @@ EXIT_INCONCLUSIVE = 7
 # on green checks while the PR sat open (its land request had stopped), and its caller read the 0 as merged. A green
 # wait the caller asked for (--until green|done|required) still exits 0 on an open PR.
 EXIT_LAND_ENDED = 8
+# `land` exits EXIT_LAND_UNQUEUED when its request was taken but no queue row for the PR could be read back within
+# LAND_ROW_VERIFY_S (on this host, or on the executor it forwards to): the request may still become a row, but nothing
+# shows one yet, so the caller must not report "land queued". 2026-11-29: cmuxterm-hq#40023 was reported "land queued"
+# by its lane while `land status` there said "nothing queued" (Leo-Ask-Trace ask-ad0c5d2484). The detector is the same
+# read: `glaeda-gh land status OWNER/REPO#N` exits 1 when no row or pending request exists for that PR.
+EXIT_LAND_UNQUEUED = 9
 # A green head is green only once nothing more is coming. teamleaderleo/leo-workspace#3538 (2026-11-05): a `wait pr
 # --sha f40f2a3d` returned success on GitGuardian's pass alone, before the fleet-reconciler (cmuxterm-hq
 # fleet-reconciler-ws-check.yml) got round to posting the `ws-check` status its merges wait on: the head was pushed
@@ -1430,6 +1445,13 @@ READ_SECONDS_MIN_READS = 10
 READ_SECONDS_WINDOW = 900.0
 REST_CHECK_PAGES = 5  # check-run pages (100 each) one PR read over REST takes at most
 REST_STATUS_PAGES = 2  # commit-status pages (100 each) likewise
+# CANCELS_BY_NAME: manaflow-ai/cmux#65652 at 209ff05d (2026-11-28): 1373 check runs at the head, the REST PR read took
+# only its pages, and the private-names `check` its concurrency group cancelled (0 steps, 1 s; an `edited` run
+# replaced it) stood as "1 failed" while the green runs that replaced it sat on a page it did not read. GraphQL read
+# 0 failed; `wait` exited 1 on "cancelled: private-names / check", the cancelled run was rerun by hand, and that rerun
+# failed on its own. A truncated read now reads each name it shows cancelled by name (cancels_by_name), at most this
+# many per read. Detector: test-glaeda-gh.py test_a_cancel_whose_newer_run_is_past_the_rest_pages_is_superseded.
+CANCELS_BY_NAME_MAX = 5
 # The check-run pages (100 each) a complete controller rollup serves a REST head read (rollup_head_parts): none is a
 # GitHub request, so REST_CHECK_PAGES does not bound them. 2026-11-28 10:29-12:29Z: manaflow-ai/cmux heads carry ~689
 # check runs, past REST_CHECK_PAGES * 100, so every lane VM's PR read refused the rollup that held all of them and
@@ -1559,6 +1581,13 @@ REST_PREFETCH_HELD = 24
 # first ones did not.
 LONG_WAIT_AFTER = 900
 LONG_WAIT_FACTOR = 2
+# ... except while a lane VM waits on it through this host (upstream; a HOST/ reader, downstream_waited): that lane asks
+# every UPSTREAM_EVERY and reads GitHub itself once its copy is UPSTREAM_DIRECT_AFTER old (wait_starved), and reads here
+# land on full cycles, so 2 x 60 = 120 s put every such copy past 120 s just before this host's next read (broker host
+# over REST, 2026-11-28 21:2x-22:2xZ: lane waits' copies p50 126-146 s, max 211-239 s; one lane VM alone 209 counted
+# REST of 431 sent in the hour, all "glaeda-gh wait (direct read)", ~7 GETs each; fleet "glaeda-upstream" 995 App/h).
+# Its key keeps the plain cycle (a copy at most CYCLE + UPSTREAM_EVERY + 2 TICK = 84 s old); this host's own long waits
+# keep the slow pace (CmuxWaitsRestCostTest's budget is theirs).
 REST_READ_MAX = {"pr": REST_CHECK_PAGES + REST_STATUS_PAGES + REST_RUN_PAGES + 5, "run": 2, "comment": 3,
                  "head": REST_CHECK_PAGES + REST_STATUS_PAGES + REST_RUN_PAGES + 1}
 
@@ -1572,7 +1601,8 @@ headRefName baseRefName reviewDecision updatedAt changedFiles
 baseRef { branchProtectionRule { requiredStatusCheckContexts }
 rules(first: 50) { nodes { type parameters { ... on RequiredStatusChecksParameters {
   requiredStatusChecks { context } } } } } } commits(last: 1) { nodes { commit { oid
-parents(first: 3) { nodes { oid } } SUITE_ATTEMPTS statusCheckRollup { state
+parents(first: 3) { nodes { oid } } status { contexts { context state description } }
+SUITE_ATTEMPTS statusCheckRollup { state
 contexts(first: 100) { totalCount PR_COUNTS pageInfo { hasNextPage endCursor } nodes { __typename
 ... on CheckRun { id name status conclusion detailsUrl databaseId startedAt completedAt
   isRequired(pullRequestNumber: NUM) checkSuite { databaseId conclusion app { slug }
@@ -1680,6 +1710,10 @@ SUITE_COUNTS = """query($suites: [ID!]!) { rateLimit { limit remaining resetAt c
 # it keeps its fingerprint, and a probe that matches confirms it (still partial, never greener: checksPageError stays).
 SUITES_PAST_ONE_PAGE = "graphql: last real attempt: more than 100 check suites on one commit"
 STABLE_PARTIAL = frozenset({SUITES_PAST_ONE_PAGE})
+# A partial of that shape read before the later pages were paged (#3161, #3166) is not the head's true shape: probe_ok
+# refuses it until one full read since then (wholeAt, which only a full read moves) pages the rest. cmux-cp-1,
+# 2026-11-28 04:04Z: cmux#63508 stayed "28 of 896 read" for hours, its stale partial confirmed by probe after probe.
+SUITES_PAGED_SINCE = 1795840247.0
 
 
 def ran_nothing_suites(commit: dict | None) -> list[str] | str:
@@ -3141,6 +3175,21 @@ GITHUB_OPENER = urllib.request.build_opener(NoRedirect, EdgeHTTPSHandler)
 CONTROLLER_CONNECT_DEADLINE = threading.local()
 
 
+def controller_gunzip(body: bytes) -> bytes:
+    """A controller answer's gzip body, decompressed to at most MAX_BODY bytes (ValueError past it or when corrupt):
+    the cap stays on what is parsed, not only on what crossed the wire."""
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = inflate.decompress(body, MAX_BODY + 1)
+    except zlib.error as error:
+        raise ValueError(f"controller gzip body: {error}") from None
+    if len(out) > MAX_BODY or inflate.unconsumed_tail:
+        raise ValueError("controller gzip body past MAX_BODY")
+    if not inflate.eof:
+        raise ValueError("controller gzip body truncated")
+    return out
+
+
 class ControllerConnect:
     """A connect deadline of its own; the request's timeout then covers the reads."""
 
@@ -4082,7 +4131,11 @@ APP_POOL_PUSHED_MIN_LEFT = 120.0  # a pushed token this close to its end is not 
 APP_POOL_FLOOR = 500  # an App answer with fewer left: the pool's other users (base_red_watch, cmux-ci) keep the rest
 APP_POOL_BENCH_FILE = "app-pool-benched.json"  # the scopes the App refused, kept across a re-exec (restore_bench)
 APP_POOL_REPO = re.compile(r"/repos/([A-Za-z0-9][A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]+(?:/|\?|$)")
-APP_POOL_GRAPHQL_OWNER = re.compile(r"^o\d+$")
+# A query's owner variable: the aliased reads' o0, o1, ..., and a single-repository query's plain $owner (SUITES_MORE).
+# Reading only o\d+ put every suites-more page on the login as "graphql-no-owner": the land host, 2026-11-29
+# 05:40-06:11Z, 239 of its 264 login-fallback rows, every page past a cmux head's first 100 check suites, while the
+# login's GraphQL hour ran about 3,900 points against the 850 its shims logged.
+APP_POOL_GRAPHQL_OWNER = re.compile(r"^(?:o\d+|owner)$")
 APP_POOL_GRAPHQL_URL = re.compile(r"^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]+)(?:/|$)", re.I)
 # The follow-up queries of a read name their repository another way: a head and its check pages in the query text
 # (head_query's repository(owner:"X",name:"Y")), and a suite's or a check run's nodes(ids:) not at all, so the daemon
@@ -5441,24 +5494,6 @@ def transport_reason(error: BaseException) -> str:
     return name
 
 
-def controller_body(response, encoding: str | None) -> bytes:
-    """A controller answer's body, at most MAX_BODY bytes once inflated. Every Controller read asks for gzip: on
-    2026-11-28 cmux-lawrence's controller sent 17 MB/s of uncompressed feed answers over the tailnet (180
-    /v1/github/events reads a second; 10 s of the feed is 202,466 B plain, 15,919 B gzip), which kept its tailscaled
-    at 100-195% CPU and cost 5-33% loss to every AWS Mac. An answer that inflates past the cap is a WatchError."""
-    raw = response.read(MAX_BODY)
-    if (encoding or "").strip().lower() != "gzip":
-        return raw
-    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    try:
-        body = inflate.decompress(raw, MAX_BODY + 1)
-    except zlib.error as error:
-        raise WatchError(f"controller: bad gzip body: {error}") from None
-    if len(body) > MAX_BODY or inflate.unconsumed_tail:
-        raise WatchError(f"controller: answer over {MAX_BODY} bytes once inflated")
-    return body
-
-
 class Controller:
     """The build controller's GitHub events (cmuxterm-hq#675) over the tailnet: no GitHub quota.
     Without a token it answers for public repositories only."""
@@ -5485,7 +5520,9 @@ class Controller:
     def get(self, path: str, timeout: float | None = None) -> dict:
         """One JSON answer. Raises NoReceiver (404, 503) or WatchError."""
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-        headers["Accept-Encoding"] = "gzip"  # controller_body: the feed is about 13x smaller gzipped
+        # gzip: a 205 KB rollup is 24 KB gzipped; over a 180 ms path its plain transfer alone took 0.9-2.3 s
+        # against CONTROLLER_ROLLUP_TIMEOUT 2.0 s (the controller gzips for any client that asks).
+        headers["Accept-Encoding"] = "gzip"
         request = urllib.request.Request(self.base + path, headers=headers)
         try:
             read = CONTROLLER_READ_TIMEOUT if timeout is None else timeout
@@ -5501,7 +5538,11 @@ class Controller:
             CONTROLLER_CONNECT_DEADLINE.seconds = min(CONTROLLER_CONNECT_TIMEOUT, left)
             try:
                 with hard_deadline(deadline), CONTROLLER_OPENER.open(request, timeout=read) as response:
-                    doc = json.loads(controller_body(response, (getattr(response, "headers", None) or {}).get("Content-Encoding")))
+                    body = response.read(MAX_BODY)
+                    sent = getattr(response, "headers", None)  # a bare file-like answer has none: plain
+                    if sent is not None and (sent.get("Content-Encoding") or "").strip().lower() == "gzip":
+                        body = controller_gunzip(body)
+                    doc = json.loads(body)
             finally:
                 CONTROLLER_CONNECT_DEADLINE.seconds = None
         except urllib.error.HTTPError as error:
@@ -5927,6 +5968,56 @@ def controller_green_rollup(doc: object, sha: str) -> list[dict] | None:
     return nodes
 
 
+# LAND_ROLLUP_SETTLED (2026-12-01). LAND_ROLLUP_READY judges a checks wait at once only on a head the controller calls
+# all green, and every cmux head carries a context that is never green while it lands: the HQ advisory status
+# `next-autoland / verdict` (pending for hours: "did not judge this head within 60m"), a cancelled `warn` or
+# `risk evidence` run, a base-red `pr pipeline / linux` land_judge excuses. So the fast path almost never fired: on
+# the land host, 2026-11-22..30, of 123 merged cmux PRs with a judgment before their last check finished, 5 were judged
+# on the check-completed event and 2 on a green rollup; 23 waited for their wait's timer (checks_woke, a median
+# 20.1 min after the last check, p90 42 min) and 46 for the copy's re-read (fp_moved, 4.7 min, p90 17 min).
+# All five timer-woken heads read back (cmux#70755, #59158, #61023, #62216, #63578) held `next-autoland / verdict`
+# pending. land_judge never waits for it (engine.py ADVISORY_STATUS_PREFIXES, OWN_STATUSES) nor for an unfinished
+# advisory run (advisory_unfinished). A settled head is one where nothing land_judge waits for is unfinished, red or
+# not: the queue asks land_judge then, on its own live read (LAND_EVENT_LIVE), and land_judge decides. It is a
+# trigger only, never a snapshot: controller_green_rollup alone is ever handed to land_judge as its rollup.
+LAND_SETTLED_STATUS_PREFIXES = ("next-autoland / ",)  # land_judge ADVISORY_STATUS_PREFIXES
+LAND_SETTLED_OWN_STATUSES = frozenset({"land-judge", "merge-hold"})  # land_judge OWN_STATUSES: its output, not input
+
+
+def controller_settled(doc: object, sha: str) -> bool | None:
+    """Whether the controller rollup DOC of SHA says nothing land_judge waits for is still unfinished there
+    (LAND_ROLLUP_SETTLED): True when every check run's newest attempt (per app, suite and name) has completed, whatever
+    its conclusion, except one still queued or running whose name is advisory (LANDABLE_ADVISORY), and no commit status
+    is pending except an HQ advisory one (LAND_SETTLED_STATUS_PREFIXES) or land_judge's own. False when another is
+    unfinished; None when the rollup cannot say (incomplete, another commit's, empty, a malformed entry)."""
+    if not isinstance(doc, dict) or doc.get("complete") is not True or str(doc.get("sha") or sha).lower() != sha:
+        return None
+    runs = (doc.get("check_runs") or {}).get("check_runs") if isinstance(doc.get("check_runs"), dict) else None
+    statuses = (doc.get("status") or {}).get("statuses") if isinstance(doc.get("status"), dict) else None
+    if not isinstance(runs, list) or not isinstance(statuses, list) or not runs + statuses:
+        return None
+    newest: dict[tuple, dict] = {}
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("id"), int) or not isinstance(run.get("name"), str):
+            return None
+        suite = run.get("check_suite") if isinstance(run.get("check_suite"), dict) else {}
+        app = run.get("app") if isinstance(run.get("app"), dict) else {}
+        key = (app.get("slug"), suite.get("id"), run["name"])
+        if key not in newest or run["id"] > newest[key]["id"]:
+            newest[key] = run
+    for run in newest.values():
+        if run.get("status") != "completed" and not LANDABLE_ADVISORY.search(run["name"]):
+            return False
+    for st in statuses:
+        if not isinstance(st, dict) or not isinstance(st.get("context"), str):
+            return None
+        context = st["context"]
+        if str(st.get("state") or "").lower() in ("pending", "expected", "") \
+                and not context.startswith(LAND_SETTLED_STATUS_PREFIXES) and context not in LAND_SETTLED_OWN_STATUSES:
+            return False
+    return True
+
+
 def suites_path(root: str, sha: str) -> str:
     return f"{root}/commits/{sha}/check-suites?per_page={PR_REST_SUITE_PAGE}"
 
@@ -6070,7 +6161,24 @@ def rest_pr_node(pull: dict, checks: dict, statuses: list[dict], runs: list[dict
     nodes = rest_contexts(checks, statuses, runs, required, workflows)
     rollup = None
     if nodes:
-        results = [n.get("conclusion") if n["__typename"] == "CheckRun" else n.get("state") for n in nodes]
+        # A cancelled or stale check run whose workflow has a newer run of the same name read here is superseded (the
+        # concurrency group cancels the older run when a newer one starts): parse_pr drops it, so the state does too
+        # (manaflow-ai/cmux#65652 at 209ff05d, CANCELS_BY_NAME). A real failure still counts, superseded or not.
+        newest: dict[tuple, int] = {}
+        for n in nodes:
+            run = (n.get("checkSuite") or {}).get("workflowRun") if n["__typename"] == "CheckRun" else None
+            if run and run.get("databaseId") is not None:
+                key = ((run.get("workflow") or {}).get("databaseId"), n.get("name"))
+                newest[key] = max(newest.get(key, 0), int(run["databaseId"]))
+
+        def superseded_cancel(n: dict) -> bool:
+            run = (n.get("checkSuite") or {}).get("workflowRun") if n["__typename"] == "CheckRun" else None
+            if not run or run.get("databaseId") is None or n.get("conclusion") not in ("CANCELLED", "STALE"):
+                return False
+            return newest[((run.get("workflow") or {}).get("databaseId"), n.get("name"))] > int(run["databaseId"])
+
+        results = [n.get("conclusion") if n["__typename"] == "CheckRun" else n.get("state") for n in nodes
+                   if not superseded_cancel(n)]
         pending = any(n["__typename"] == "CheckRun" and n.get("status") != "COMPLETED" or
                       n["__typename"] == "StatusContext" and n.get("state") in {"PENDING", "EXPECTED"} for n in nodes)
         truncated = (checks.get("total_count") or 0) > len(checks.get("check_runs") or [])
@@ -6245,6 +6353,27 @@ def pr_head_parent(node: dict, commits: list) -> str:
     return first if SHA40.fullmatch(first) else ""
 
 
+# A cmux head carries 400 to 900 check runs, and the rollup lists its commit statuses after them, so a truncated
+# rollup's first page never names one: land_update_held could only count them (statusContextCountsByState) and held
+# every base merge on any pending one. manaflow-ai/cmux#66657 at 16f4543f (2026-11-29): 856 check runs, every one
+# finished, the one unfinished context "next-autoland / verdict" pending ("did not judge this head within 60m"),
+# which LAND_LANDER_VERDICT already lets through when it is named; unnamed past page one, the update land_judge named
+# was deferred "checks still running at the head" at 22:55Z, 23:04Z, 23:11Z and 23:21Z until a person sent it. The
+# commit's own status list (Commit.status.contexts, a plain list, no connection to page) names every status in the
+# same read. Detector: test-glaeda-gh.py test_a_truncated_rollups_lander_verdict_past_page_one_holds_no_base_merge.
+def commit_statuses(commits: list) -> list[dict] | None:
+    """Every commit status at the head, as land checks ({name, workflow None, status, description}), from the read's
+    Commit.status; None when the read did not ask for it (a REST-built or older copy)."""
+    commit = ((commits or [{}])[0] or {}).get("commit") or {}
+    if "status" not in commit:
+        return None
+    rows = ((commit.get("status") or {}).get("contexts")) or []
+    done = {"SUCCESS", "FAILURE", "ERROR"}
+    return [{"name": c.get("context"), "workflow": None,
+             "status": "COMPLETED" if c.get("state") in done else "PENDING", "description": c.get("description")}
+            for c in rows if isinstance(c, dict)]
+
+
 def parse_pr(node: dict) -> dict:
     commits = ((node.get("commits") or {}).get("nodes") or [{}])
     rollup = ((commits[0] or {}).get("commit") or {}).get("statusCheckRollup") or {}
@@ -6361,6 +6490,7 @@ def parse_pr(node: dict) -> dict:
         "checksTotal": contexts.get("totalCount", len(checks)),
         "checkCounts": check_counts(contexts),
         "checksTruncated": bool((contexts.get("pageInfo") or {}).get("hasNextPage")),
+        **({"statusesAll": every} if (every := commit_statuses(commits)) is not None else {}),
         # a read whose head commit came back null or absent (a latched or cut-short answer) read no rollup at all:
         # partial, so no wait calls it "nothing reported" or green (check_verdict, wait_step's deadline)
         **({"checksPageError": "graphql: no head commit in the read (rollup unread)"}
@@ -10170,6 +10300,13 @@ class Daemon:
         at = e.get("waitedAt")
         return isinstance(at, (int, float)) and self.now - at < WAIT_INTEREST
 
+    def downstream_waited(self, e: dict) -> bool:
+        """Whether a waiter on another host reads this key through this one (a HOST/ reader, upstream_read) lately, while
+        it is waited: that waiter reads GitHub itself once its copy is UPSTREAM_DIRECT_AFTER old (LONG_WAIT_AFTER)."""
+        # (a HOST/ reader is restamped only every READER_REFRESH while it stays the watch's latest)
+        return self.waited(e) and any("/" in r and self.now - t < READER_REFRESH + WAIT_INTEREST
+                                      for r, t in (e.get("readers") or {}).items())
+
     def last_read(self, e: dict) -> float:
         """When GitHub was last read for this entry, or a REST read of it last ended (a read that failed must move
         back too, or failing keys would hold the head of every tick): a controller-fed run's REST clock, else its
@@ -10619,7 +10756,7 @@ class Daemon:
                     continue  # the controller's issue_comment webhooks carry its new comments (merge_comments)
                 want = self.idle_interval(e, interval) if kind == "pr" and not terminal(kind, c.get("data")) else interval
                 if (kind == "pr" and path == "rest" and self.waited(e) and not terminal(kind, c.get("data"))
-                        and self.now - self.wait_start(e) >= LONG_WAIT_AFTER):
+                        and self.now - self.wait_start(e) >= LONG_WAIT_AFTER and not self.downstream_waited(e)):
                     want = max(want, interval * LONG_WAIT_FACTOR)  # a long wait over REST (a nudge still reads it)
                 if kind == "pr" and self.stream_quiet(e) and events_settled(c.get("data")):
                     # settled and its stream live and quiet since the read: a stream event nudges it (streams_tick)
@@ -11325,7 +11462,25 @@ class Daemon:
         is not stopped (and they did not just come from it); the rest go first next tick."""
         came = {e["key"] for e in spilled}
         if self.mode("graphql") == "stop":
-            return self.defer(left, f"REST {self.rest_hold()} and GraphQL is stopped (under its reserve)")
+            # The login's stop holds the login's reads only: what an App's GraphQL answers goes there this tick
+            # (batched lets an App chunk past the login's stop). read_rest hands over everything after the first
+            # entry it could not admit, so one watch no App serves (or one benched node) deferred every App-servable
+            # PR behind it. A land host, 2026-12-01 00:00Z: "344 pr reads deferred ... the login's REST latch holds
+            # until 00:07:59Z" while the host's App pools had their hour. Leo: "we litearlly have 20 fuckign quota
+            # goblis. how are our calls not getting shimed".
+            on_app: list[dict] = []
+            for kind in ("pr", "comment", "run", "head"):
+                mine = [e for e in left if e["key"].startswith(kind + ":") and e["key"] not in came]
+                picked = self.app_eligible_by_owner(kind, mine, "graphql") if mine else []
+                if picked:
+                    log({"event": "fallback", "to": "graphql-app", "kind": kind, "entries": len(picked)})
+                    on_app += picked
+                    self.defer(self.batched(kind, picked, self.graphql_fetch[kind]),
+                               f"REST {self.rest_hold()} and the App's GraphQL stopped partway")
+            sent = {e["key"] for e in on_app}
+            rest = [e for e in left if e["key"] not in sent]
+            return self.defer(rest, f"REST {self.rest_hold()} and GraphQL is stopped (under its reserve)") \
+                if rest else None
         held = [e for e in left if e["key"] in came]
         for kind in ("pr", "comment", "run", "head"):
             mine = [e for e in left if e["key"].startswith(kind + ":") and e["key"] not in came]
@@ -11688,7 +11843,7 @@ class Daemon:
                                         settle=self.land_settle,
                                         feed_quiet=self.land_feed_quiet, read_room=self.land_read_room,
                                         feed_done=self.land_feed_done, checks_done=self.land_checks_done,
-                                        rollup_nodes=self.land_rollup_nodes)
+                                        rollup_nodes=self.land_rollup_nodes, rollup_settled=self.land_rollup_settled)
         if executor is not None:
             self.land_queue.dispatch_forwards(executor)
             return
@@ -11789,19 +11944,30 @@ class Daemon:
                 or self.now - self.controller_feed_at < CONTROLLER_FEED_EVERY:
             return
         self.controller_feed_at = self.now
+        # The feed read's budget is put back after it, as follow_controller does: left set, it outlived the read, and
+        # every later controller ask on this host (the land pass's rollups: land_controller_budget takes the min) found
+        # no room and answered None. one upstream host, 2026-11-29: 258 of 503 land rows heard a check-completed event and 8
+        # were judged on it (checks_done_event); 27 of 38 merged heads whose last check was a run waited for
+        # fp_moved/woke instead, p50 13.7 min after it. Detector: test-glaeda-gh.py
+        # test_an_upstream_hosts_feed_read_leaves_the_land_passs_rollup_room.
         self.controller_budget_end = time.monotonic() + CONTROLLER_TICK_BUDGET
-        if not self.controller_room():
-            return
         try:
-            pages = self.read_feed()
-        except WatchError:
-            self.feed_live_since = None  # what the feed misses while out is not known
-            self.controller_down_until = self.now + CONTROLLER_RETRY
+            if not self.controller_room():
+                return
+            try:
+                pages = self.read_feed()
+            except WatchError:
+                self.feed_live_since = None  # what the feed misses while out is not known
+                self.controller_down_until = self.now + CONTROLLER_RETRY
+                self.save_feed_view()
+                return
+            self.controller_feed_error = None  # a later page that failed: the cursor stays at the pages taken
+            self.took_feed(pages)
             self.save_feed_view()
-            return
-        self.controller_feed_error = None  # a later page that failed: the cursor stays at the pages taken
-        self.took_feed(pages)
-        self.save_feed_view()
+        finally:
+            self.controller_budget_end = float("inf")
+            with contextlib.suppress(AttributeError):
+                self.controller.budget_end = float("inf")
 
     def upstream_left(self) -> float:
         """Seconds left of this tick's UPSTREAM_TICK_BUDGET for one upstream run, at most UPSTREAM_DEADLINE."""
@@ -12422,8 +12588,13 @@ class Daemon:
                 to_rest += chunk
                 continue
             on_app = bool(self.app_entries_eligible(kind, chunk, "graphql"))
-            if (self.mode("graphql") == "stop" and not on_app) or self.gql_down():
+            if self.gql_down():
                 return to_rest + chunk + [e for c in queue for e in c]
+            if self.mode("graphql") == "stop" and not on_app:
+                # Only this chunk has nowhere to go: one an App answers, queued behind it, still goes this tick (the
+                # chunks are one repository each, so one repo with no App used to hand every App chunk back unread).
+                to_rest += chunk
+                continue
             # The pace is the login's (gql_minute_points counts no App point), so a chunk the App answers is never
             # held by it. One host, 2026-11-22: every PR batch went on the App (12,500 an hour, under 5% spent) while
             # the login's head and check-page queries filled the minute, and 1,242 PR reads sat deferred behind
@@ -13328,6 +13499,8 @@ class Daemon:
             return "not-open-whole"
         if not isinstance(c.get("fullAt"), (int, float)):
             return "no-full"
+        if data.get("checksPageError") in STABLE_PARTIAL and not c.get("wholeAt", 0) >= SUITES_PAGED_SINCE:
+            return "partial-before-paging"
         if self.now - c["fullAt"] >= (PR_FULL_PENDING_EVERY if self.queued_pending(e) or self.queued_red(e)
                                       else PR_FULL_BEHIND_EVERY if self.pr_behind(c) else PR_FULL_EVERY):
             return "full-due"
@@ -14281,6 +14454,32 @@ class Daemon:
         """A commit's, a pull's or a run's job-list read, shared by every watch on it (repo_part, REST_HEAD_PART_TTL)."""
         return self.repo_part(old, new, path, slim, None, REST_HEAD_PART_TTL)
 
+    def cancels_by_name(self, old: dict, parts: dict, root: str, sha: str, checks: dict) -> dict:
+        """CHECKS (rest_head's) with every check run of each name a truncated read shows cancelled or stale, read by name:
+        one conditional `commits/SHA/check-runs?check_name=NAME&filter=all` per such name (at most CANCELS_BY_NAME_MAX,
+        while the REST share has room). A cancel is no test result, and the newer run that replaced it can sit past the
+        pages read: parse_pr then sees both and drops the superseded one, as on a whole read. A read that fails, or a
+        name past the bound, leaves that cancel as read (failed), as before. CANCELS_BY_NAME has the case."""
+        listed = list(checks.get("check_runs") or [])
+        if int(checks.get("total_count") or 0) <= len(listed):
+            return checks
+        names = sorted({str(c["name"]) for c in listed if c.get("name") and str(c.get("status") or "").lower() == "completed"
+                        and str(c.get("conclusion") or "").lower() in ("cancelled", "stale")})[:CANCELS_BY_NAME_MAX]
+        if not names or not (self.rest_room(len(names)) and self.rest_above_floor()):
+            return checks
+        seen = {c.get("id") for c in listed}
+        for name in names:
+            path = f"{root}/commits/{sha}/check-runs?check_name={urllib.parse.quote(name, safe='')}&filter=all&per_page=100"
+            try:
+                doc = self.head_part(old, parts, path, slim_check_runs)
+            except WatchError:
+                continue
+            for c in (doc or {}).get("check_runs") or []:
+                if c.get("name") == name and c.get("id") not in seen:
+                    seen.add(c.get("id"))
+                    listed.append(c)
+        return {**checks, "check_runs": listed}
+
     def fetch_pr_rest(self, e: dict) -> None:
         """One PR over REST, for when GraphQL is the poorer bucket: the pull, its head's check runs,
         statuses and workflow runs (for superseded runs), the repo's workflow names, and the base
@@ -14316,6 +14515,7 @@ class Daemon:
                 if ((pull.get("head") or {}).get("sha") or "") != sha:  # (a push the issue had not shown yet)
                     sha = (pull.get("head") or {}).get("sha") or ""
                     checks, statuses, runs, workflows = self.rest_head(old, parts, root, sha)
+            checks = self.cancels_by_name(old, parts, root, sha, checks)
             base = urllib.parse.quote(str((pull.get("base") or {}).get("ref") or ""), safe="/")
             listed = checks["check_runs"]
             # a deleted base (a stacked PR's, after its merge) has no requirements left to read
@@ -14465,7 +14665,17 @@ class Daemon:
             # the room controller_rollup_doc asks for: a pass left too little for one rollup ask defers the row (asked
             # next pass, not cached), never caches the None the doc read would return
             raise LandRollupDeferred(sha)  # this pass's LAND_ROLLUP_BUDGET is spent: asked next pass, not cached
-        return controller_green_rollup(self.controller_rollup_doc(f"/repos/{owner}/{repo}", sha), sha)
+        doc = self.controller_rollup_doc(f"/repos/{owner}/{repo}", sha)
+        settled = getattr(self, "land_settled", None)
+        if settled is None or len(settled) > 4096:
+            settled = self.land_settled = {}
+        settled[(key, sha)] = controller_settled(doc, sha)  # the same answer, no second ask (land_rollup_settled)
+        return controller_green_rollup(doc, sha)
+
+    def land_rollup_settled(self, key: str, sha: str) -> bool | None:
+        """controller_settled of the rollup land_rollup_nodes last asked for KEY at SHA (LAND_ROLLUP_SETTLED), taken
+        once; None when it asked none."""
+        return (getattr(self, "land_settled", None) or {}).pop((key, str(sha or "").lower()), None)
 
     @contextlib.contextmanager
     def land_controller_budget(self) -> Iterator[None]:
@@ -16512,6 +16722,20 @@ LAND_FORWARDED = "forwarded"
 LAND_SERVE_RELAYED = frozenset({"land", "withdraw", "status", "outcomes"})
 LAND_SERVE_RELAY_KEY = "relayedBy"
 LAND_REQUESTER_SHAPE = re.compile(r"[^\s\x00-\x1f]{1,200}")  # acpmux send takes it as one argv word
+# A re-request of an open row: what it keeps waiting for. cmux-cp-1, 2026-11-29: manaflow-ai/cmux#66283, handed off at
+# 07:17Z by a lane VM held for draining (handoff_held) at a new head, met cp-1's open row for the PR (created 03:11Z)
+# in "waiting"; apply requeued only a checks wait at a new pin and woke only a pr or run wait at the same one, so the
+# row kept its old wait and answered "waiting, not yet judged there" for an hour, until the forwarder took it back
+# (forward_bound 08:18Z) and a manual full-ci pulse at 08:11Z gave the far feed an event. #64687 (a row from 11-28
+# 21:44Z, handed off 08:55Z) sat the same way. Now a hand-off (LAND_HANDOFF_REQUEST_PREFIX, or a forward's "handoff")
+# or a request at a new pin requeues a waiting row whatever its wait, but a quota park (nothing may be read for it
+# until its window) and, for a same-pin hand-off, a head_change wait (a step of its own may have pushed).
+# Detector: test-glaeda-gh.py LandForwardTest.test_a_hand_off_onto_a_waiting_row_is_judged_now.
+LAND_REREQUEST_KEEPS = frozenset({"quota"})
+LAND_HANDOFF_REQUEST_PREFIX = "lane-handoff:"  # the broker's land_handoff request id (lane-handoff:OWNER.REPO.N:SHA)
+# A forwarded row whose far queue still answers "not yet judged" this long after its hand-off is red in `land status`
+# (forwardUnjudged): the far row is not being judged, whatever its state says. Two LAND_FORWARD_STALLED.
+LAND_FORWARD_UNJUDGED = 1800.0
 LAND_FORWARD_FILE = "forward.json"  # the last forward's outcome, for `land status`
 LAND_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,160}")
 
@@ -17471,7 +17695,20 @@ LAND_RETRY_STREAK_STOP = 8  # ... for could-not-judge answers (quota, unreadable
 # 8 backoffs (~3 h) to stop as base_merge_transient "never for a conflict ... next: none", which no owner was told
 # to act on. One retry covers a blip; the conflict stop names the hand merge and reaches the owner.
 LAND_CONFLICT_FETCH_STOP = 2
+# ... counting only fetches that ran and failed (LAND_FETCH_RAN). glaeda#2567, 2026-11-29: a hook-pin conflict
+# LAND_HOOK_PIN settles by itself stopped `conflict` for a hand merge after one `git merge-tree` "unable to read blob"
+# and two broker answers "busy ... this standby leaves history fetches to the primary broker": neither is this host
+# failing to fetch a base (cmux#56666's fetch ran past its deadline every time); the broker refused before anything
+# started, or the fetch worked and a local object read failed. Those back off and count to LAND_RETRY_STREAK_STOP only.
+LAND_FETCH_NOT_RUN_RE = re.compile(r"\bbusy\b|nothing was started|leaves history fetches", re.I)
 LAND_GITHUB_CONFLICT_KINDS = frozenset({"base", "merge", "update_branch"})
+
+
+def land_fetch_ran(why: str) -> bool:
+    """LAND_FETCH_NOT_RUN_RE's comment: True when WHY, a failed base merge's reason, is a fetch that ran and failed."""
+    return why.startswith("the fetch of ") and not LAND_FETCH_NOT_RUN_RE.search(why)
+
+
 # The steps of a could-not-judge answer: a retry, and the mirror fill an unreadable answer names (fetch), whose
 # failures step_refused counts on their own
 LAND_RETRY_KINDS = frozenset({"retry", "fetch"})
@@ -17505,9 +17742,13 @@ LAND_WAIT_KINDS = frozenset({"wait_pr", "wait_run"})
 # fingerprint -- is the queue working as designed when a bound ran out, and redundant only when it was a change the
 # verdict provably does not depend on. Counting the two together read as waste and invited a hold that would have
 # delayed every recovery (hq#15832 Fix 120: 171 unmoved judgments, 161 of them a bound running out).
+# Judgments an event asked for, which land_judge makes on its own live read with no snapshot wait (judge). Measured on
+# the land host, 2026-11-22..30: 74 of 769 event judgments sat in a snapshot wait first (snapshot_wait to snapshot_missing:
+# p50 192 s, p90 283 s), the wait that LAND_SNAPSHOT_WAIT bounds for timer and copy judgments, which stay as they are.
+LAND_EVENT_LIVE = frozenset({"checks_done", "rollup_settled"})
 LAND_JUDGE_WHY = frozenset({"queued", "woke", "no_data", "repin", "head_moved", "head_timeout", "checks_woke",
                             "run_done", "comment_seen", "reran", "fp_moved", "data_seen", "stuck_carry", "checks_done",
-                            "rollup_ready", ""})
+                            "rollup_ready", "rollup_settled", ""})
 LAND_JUDGE_DUE = frozenset({"queued", "woke", "no_data", "repin", "head_timeout", "checks_woke", "stuck_carry"})
 LAND_WAIT_STUCK = 4 * 3600.0
 # The rest of the waits land_judge names never count toward LAND_STREAK_STOP either: a review still running
@@ -17580,8 +17821,18 @@ LAND_HANDOFF_BROKER_ONLY = frozenset({"full_tier_label"})
 # list, or a land_judge from before the lane cycle), or full-ci's fallback pulse ("Could not add full-ci through this
 # lane VM's broker", "Took full-ci off but could not add it back"). Any other land_tier_pending is a step here: the
 # cycle (LAND_COMMAND_PULSE), the base merge of a spent cycle, or the label add.
+# And the label write a lane VM's own gh refused before sending it: land_judge's add or remove of ready-to-land fell
+# back to `gh api -X POST|DELETE .../labels`, which a broker client's gh never carries ("gh: not sent: nothing left this
+# VM for this call", "gh api -X POST: only GET reads go through the broker"). The same on every call, so the three
+# judgments that followed stopped the entry "3 identical refusals in a row" in about 90 s, green, and its requester was
+# asked to run that same POST, which the VM refuses again. A lane VM, 2026-11-30 18:20Z to 12-01 00:20Z: all 3
+# land_tier_pending stops in its store in 24 h read so (cmux#70016, cmux#70110, glaeda#3337); glaeda#3337 merged
+# minutes after a hand-off by hand. Now the first such judgment is handed off, once per head, as the refusals above.
+# Detector: test-glaeda-gh.py test_a_land_tier_stop_whose_label_write_the_vms_gh_refused_hands_the_land_off.
 LAND_HANDOFF_LABEL_REFUSED = (r"|\blane VM's broker cannot take\b|\bCould not (?:add|take off) full-ci through this lane "
-                              r"VM's broker\b|\bTook full-ci off but could not add it back\b")
+                              r"VM's broker\b|\bTook full-ci off but could not add it back\b"
+                              r"|\bCould not (?:add|remove) ready-to-land: gh: (?:not sent: nothing left this VM for this "
+                              r"call\b|[^\n]{0,200}?\bonly GET reads go through the broker\b)")
 LAND_HANDOFF_BROKER_REFUSED_CODES = frozenset({"tool_error", "compile_missing", "land_tier_pending"})
 LAND_HANDOFF_BROKER_REFUSED = re.compile(r"\blane-gh broker refuse[sd]\b|\blane-gh call \S+ \S+: refused: "
                                          + LAND_HANDOFF_LABEL_REFUSED)
@@ -17754,6 +18005,51 @@ def land_base_update_unnamed(code: str, reason: str) -> bool:
     PR's own files. Its force and stock need then do not lift the once-per-land rule."""
     return (code == "base_update" and land_base_update_once()
             and not LAND_BASE_UPDATE_OWN_FILES.search(str(reason or "")))
+
+
+# The one base merge is spent at any head that is itself a merge, not only at the head this row's own update made.
+# manaflow-ai/cmux#70128, 2026-12-01: the land merged the base at 02:02Z (2b721c08), a merge of the base no step of
+# this row sent came at 03:19Z (3b5d2789, first parent 2b721c08), and at 03:55Z the row judged 3b5d2789 not_run (a
+# check cancelled, no check named as needing a newer base) and merged the base a third time (f9e9d5f6): each merge a
+# new head whose whole CI ran again. The row had been handed off again at 2b721c08, so its updatedHead never named
+# that chain and LAND_UPDATE_ONCE never read it. A head whose read shows two parents is a base merge already, whoever
+# made it: an unnamed update there stops update_again_unnamed as at the row's own head, but only for a refusal code
+# another base merge cannot change (LAND_MERGE_HEAD_REPEATS): not_run is a check the route skipped on a base-merge
+# head, and the next base-merge head skips it again (#70128 at f9e9d5f6 judged not_run once more). Any other code at
+# a merge head goes on: a replay of 15 such updates, 11-24..11-27, found 4 that merged on the head they made (cancelled,
+# checks_running, base_update), so stopping those turns a working land into a hand-run one. A named need, a
+# non-stock force, a refusal that named the step and a base_update whose reason names the PR's own files go on as
+# before. GLAEDA_LAND_MERGE_HEAD_ONCE=0 restores the row-only rule. Detector: test-glaeda-gh.py
+# LandTest.test_an_unnamed_update_at_a_base_merge_another_writer_made_stops_by_name
+LAND_MERGE_HEAD_REPEATS = frozenset({"not_run"})
+
+
+def land_merge_head_once() -> bool:
+    return os.environ.get("GLAEDA_LAND_MERGE_HEAD_ONCE", "1").strip() != "0"
+
+
+def land_update_again_kind(e: dict, head: str, data: dict | None) -> str:
+    """Why an update at HEAD would be a second base merge for land row E: "own" when HEAD is the head this row's own
+    update made (updatedHead), "merge" when the cache's read of HEAD (DATA) shows a two-parent commit (a base merge
+    another writer, or an earlier row, made), else ""."""
+    if not head:
+        return ""
+    if head == e.get("updatedHead"):
+        return "own"
+    if not land_merge_head_once() or str((data or {}).get("headRefOid") or "").lower() != str(head).lower():
+        return ""
+    parents = (data or {}).get("headParents")
+    return "merge" if isinstance(parents, list) and len(parents) == 2 else ""
+
+
+# Every update this queue sends is kept on its row (ownUpdates, the newest LAND_OWN_UPDATES_KEEP) and in the land
+# outcome a forwarding host and the ledger read (land_outcome_row "updates"): the head it replaced, the judgment's
+# code and reason, the needs it named, whether that head's checks were all green, and whether it was a second merge.
+# Before, the outcome carried only the last verdict's code and step, so "the queue replaced a green head with its own
+# base merge" could not be counted or read back (cmux#70128's three merges left no reason). Counted per day as
+# update_sent, update_again and update_again_green (land status).
+LAND_OWN_UPDATES_KEEP = 10
+LAND_OWN_UPDATES_SHOWN = 5
 
 
 # A stale merge is never replayed, at this land's own head too (gcp-agent-lane-1/coord-successor, 2026-11-26: "on a
@@ -18132,7 +18428,21 @@ LAND_STEP_QUOTA = re.compile(LAND_QUOTA_REFUSAL.pattern + r"|GitHub(?:'s)? (?:RE
                              # the shim's low-water guard: "gh-quota: refused: the shared GraphQL quota is under its
                              # low-water floor (floor 500 of 50..; next: retry after 11:42Z ...". hq#33030, #31068 and
                              # cmux#59603 stopped merge_draft on it instead of parking until the reset.
-                             r"|\bshared (?:REST |GraphQL )?quota is under its\b", re.I)
+                             r"|\bshared (?:REST |GraphQL )?quota is under its\b"
+                             # the lane-gh broker's own words when GitHub answered its PR read for quota (cmuxterm-hq
+                             # tools/lane-gh-broker parts/30-calls-core.py): "cannot read PR 42919 (HTTP 403): quota:
+                             # PR 42919 could not be read, retry after 06:24Z (321s); nothing was written".
+                             r"|\bquota: PR \d+ could not be read, retry after \d\d:\d\dZ", re.I)
+# A judgment whose label write (land_tier_pending: ready-to-land, or compile_missing's) the broker refused for GitHub's
+# quota, a 403 or 429 naming its retry time. It parks that row until the time named and is judged again, never counted
+# toward LAND_STREAK_STOP. Read only on the broker's pr_edit refusal that land_judge quotes, never on the rest of its
+# reason (which can quote a red job's log). hq#42912 and hq#42919, 2026-11-30 06:1xZ: the ready-to-land add was refused
+# "cannot read PR 42919 (HTTP 403): quota: PR 42919 could not be read, retry after 06:24Z (321s); nothing was written",
+# each judgment counted, and both stopped "land_tier_pending: 3 identical refusals in a row" on a reset 5 minutes off.
+LAND_LABEL_WRITE_CODES = frozenset({"land_tier_pending", "compile_missing"})
+LAND_LABEL_WRITE_QUOTA = re.compile(r"\blane-gh call pr_edit \S+: refused: [^\n]{0,240}?"
+                                    r"(?:\(HTTP 4(?:03|29)\)|\bquota\b|\brate limit)[^\n]{0,240}?"
+                                    r"\bretry after \d\d:\d\d(?::\d\d)?Z", re.I)
 # The gh-quota pacer's own refusal of a content write ("gh-quota: refused: content writes are paced until reset (60s;
 # next: ...)" or "content writes are paced for 33s more (the login's ..."). It names SECONDS, not a clock time, and
 # paces this login's writes only (reads still answer), so it parks its own row for those seconds (park_quota) and
@@ -18163,9 +18473,14 @@ LAND_STEP_STOP = 6  # 60+120+240+480+960 s of backoff (~31 min) before the 6th i
 # toward LAND_STEP_STOP. It backs off on its own count (e["stepTransient"], per head) and stops "<kind>_transient" only
 # after LAND_RETRY_STREAK_STOP in a row, a stop LAND_REARM_CODES re-arms. cmux#46145, 2026-11-19: five broker refusals
 # and one "timed out after 120s" stopped it update_branch_refused, the timeout counted as the sixth.
+# GitHub's "Base branch was modified. Review and try the merge again." is the same kind: the merge raced another merge
+# into the base, which says nothing about the head, and the next try usually goes through. It matched neither this nor
+# LAND_STEP_RETRYABLE ("try the merge again" is not "try again"), so each race on a busy base counted toward the stop
+# with its full backoff. 2026-11-29 (ask-8e527a01f9): manaflow-ai/cmux#68034, green and judged ok/merge from 16:37Z,
+# was the land pool's oldest green row at 2357 s, waiting out "backoff 960 s" for this refusal.
 LAND_STEP_TRANSIENT = re.compile(r"\btimed out after \d+s\b|\bHTTP 5\d\d\b|\b5\d\d (?:Bad Gateway|Service Unavailable"
-                                 r"|Gateway Time-?out|Internal Server Error)\b|\bconnection (?:reset|timed out)\b",
-                                 re.I)
+                                 r"|Gateway Time-?out|Internal Server Error)\b|\bconnection (?:reset|timed out)\b"
+                                 r"|\bbase branch was modified\b", re.I)
 # A refusal whose step is an update-branch (land_judge's action kind "update_branch", any code: tip_merge, stale_green,
 # ws_check_stale_base, startup_failure, red_not_excused with --needs-newer-base) is taken, not counted. Before, the
 # judgment counted it toward LAND_STREAK_STOP before the step ran, so an update refused once or twice at a head (or
@@ -18197,7 +18512,13 @@ LAND_UPDATE_LOCAL = "update_noop"
 # compare BASE...HEAD decides it (update_noop): behind by 0, the head already holds the base, so the update had nothing
 # to merge and the PR is judged again at once (a second update named there stops update_branch_noop, naming the
 # rule's explain); behind by more, GitHub's answer changed nothing and it stops update_branch_no_new_head at once,
-# naming the hand update. A send that timed out (124, unanswered) or a compare that fails keeps the bounded wait.
+# naming the hand update. A compare that fails keeps the bounded wait.
+# A send that timed out (124: "the broker sent no answer", unknown, not failed) is read the same way: the compare and
+# the branch tip are the update's result, whatever was or was not answered. manaflow-ai/cmux#69653 and #66007,
+# 2026-11-30: the update-branch step exited 124, updateSent was kept without an answer, and each row waited out
+# LAND_UPDATE_ONCE (about 60 min) for a head that never came before stopping update_branch_no_new_head. Such a send
+# whose compare cannot be read either (the same dark broker drops reads) is read again each LAND_HEAD_TIMEOUT up to
+# LAND_UPDATE_ONCE, never one wait for the whole hour.
 # A ci_never_ran refusal at a head this land itself made is a "not yet", not a refusal to act on. GitHub creates a
 # push's workflow runs asynchronously, and a fast pull_request_target run can be the only run at a head for minutes
 # after the push; land_judge's ci_never_ran compares the runs it reads at the head against what PRs into the base run
@@ -18235,7 +18556,16 @@ LAND_CI_START = 600.0  # how long the repo's own pull_request run may take to ap
 LAND_JUDGE_BASE_MERGED = re.compile(r"checks still running at ([0-9a-f]{40}): (?:the base )?\S+ \([0-9a-f]{7,40}\) "
                                     r"was merged into the PR\b")
 LAND_STEP_NEXT_UPDATE = re.compile(r"\bnext: (?:gh pr update-branch \d+|gh api -X PUT \S*/pulls/\d+/update-branch)")
-LAND_STEP_NEXT_WAIT = re.compile(r"\bnext: glaeda-gh wait pr \S+[^\n;]*?(?:--timeout (\d+))?(?=\s*(?:\(|$|\n|;))")
+# cmux-gh is glaeda-gh under its other name, and the gh shim's train hold (leo-workspace tools/gh_shim_train.py
+# held_line) names its wait as `next: cmux-gh wait pr R#N --until merged --timeout S`, S running to just past the
+# train's fall-back bound, when the same pinned merge goes through directly. Matched only as glaeda-gh, that hold was
+# no named wait: each was counted toward LAND_STEP_STOP as a refused merge, backed off, judged in full again, and the
+# sixth refusal stopped the row merge_refused, green and unmerged. cmux-cp-1, 2026-11-29: cmux#66993 judged ok/merge
+# six times 06:58Z-07:40Z, five "gh-shim-train: not merged, train waiting" and one base-moved race, stopped
+# merge_refused 07:40Z, merged only on a re-queue 07:51Z; cmux#66474 the same 07:19Z-08:11Z, merged 11:13Z; land-pool
+# greenWaitP95S 2064 s (ask-8e527a01f9). Taken as the wait it names, until what it names, the row waits out the
+# train (merged: the cache ends it) or the bound (the merge after it goes through), with no stop and no re-judging.
+LAND_STEP_NEXT_WAIT = re.compile(r"\bnext: (?:glaeda|cmux)-gh wait pr \S+[^\n;]*?(?:--timeout (\d+))?(?=\s*(?:\(|$|\n|;))")
 LAND_STEP_CODE = re.compile(r"\brefused \[([a-z_]+)")
 # A finished PR is never stepped. manaflow-ai/cmuxterm-hq#13226, 2026-11-18: it merged at 07:38Z (squash e2c89417ace1)
 # while this lane VM's copy of it stayed OPEN (every broker refresh refused "read Apps busy"). land_judge judged the
@@ -18353,6 +18683,14 @@ LAND_REBUILT_DRIVERS = {
 LAND_REBUILT_WAIT = 3600.0  # one 30-min coalesce window of the catch-up, its 20-min job, and slack
 LAND_UNION_URL = "https://github.com/{repo}.git"
 LAND_MERGE_OWNERS = frozenset({"manaflow-ai", "teamleaderleo"})
+# LAND_PIN_SKEW_REPIN: land_judge's pin_skew refusal (a leo-workspace head that merged with main breaks a frozen pin
+# main changed after the PR's base) is a hash of a file main moved, so it is mechanical: the queue merges main into
+# the head here (base_merge_first, kind "pin_skew": union_plan), recomputes each machines/twins/NAME.json "sha256"
+# that no longer matches tools/NAME in the merged tree (union_repin), and pushes it as the base merge; ws-check then
+# runs on the new head. Leo, 2026-12-01: "stop stopping on arbitaryry bulhit" (lw#16906 and #17303 and a third PR
+# stopped pin_skew three times in 12 h, each a hand merge and repin). The review gate stays where the pin is one:
+# a PR whose own edit of a pinned file or its pin conflicts with main's, or a merge with no pin left to repin, keeps
+# the stop ("pin_skew") with the conflicted files and hunks, for its owner to resolve.
 LAND_UNION_DEADLINE = 120.0
 # The push of a base merge this queue made (union_push) runs the host's pre-push hook, and leo-workspace
 # tools/git-hooks/pre-push gives pr-owner's GitHub read up to PR_OWNER_CAP (150 s) before it lets the push through: a
@@ -18622,7 +18960,7 @@ LAND_FRESH_WAIT = 120.0
 LAND_COMMAND_WAIT_RUN = re.compile(r"\s*glaeda-gh wait run ([\w.-]+/[\w.-]+)/(\d+)((?:\s+--[a-z-]+(?:[ =]\S+)?)*)\s*")
 LAND_COMMAND_WAIT_PR = re.compile(r"\s*glaeda-gh wait pr ([\w.-]+/[\w.-]+)#(\d+)((?:\s+--[a-z-]+(?:[ =]\S+)?)*)\s*")
 LAND_COMMAND_TIMEOUT = re.compile(r"--timeout[ =](\d+)")
-LAND_COMMAND_UNTIL = re.compile(r"--until[ =](green|done|required|merged)\b")
+LAND_COMMAND_UNTIL = re.compile(r"--until[ =](green|done|landable|required|merged)\b")
 # The other half of that same answer: a "command" step that is a rerun, which this queue runs too.
 # land_judge's deferred_daemon_wait answers a head whose `cmux-next path routing` routed the daemon tier with the
 # same-tree cmux-tui deferred with one of two next steps, both carried as a "command" under code `checks_running`:
@@ -18793,6 +19131,27 @@ LAND_FORWARD_QUIET = LAND_DUE_LATE
 # One value, set once: it was set here to 300.0 and again below to 900.0, so 900.0 ruled both uses and this line's
 # 300 was never in force.
 LAND_FORWARD_READ_WAIT = 900.0
+# LAND_FORWARD_LAST_HOLD: a no-verdict fyi sent once the far host's hold lapses names that host's last answer and its
+# age (forward_last_hold), so the requester reads why the row sat. 24 h to 2026-11-29 03:00Z on one lane VM: 28
+# forward_quiet events on 24 PRs (median 1630 s); 17 had a forward_quiet_held on record first (8 checks_running, 2
+# cancelled_rerun, 1 red_not_excused with the merge train boarded). manaflow-ai/cmux#66085: the far host held it
+# red_not_excused at 2225 s on a red its base also had, then stopped answering, and the fyi at 3605 s said only "no
+# verdict has come back". Detector: test-glaeda-gh.py
+# test_a_no_verdict_fyi_after_a_lapsed_hold_names_the_far_hosts_last_answer.
+# LAND_FORWARD_BOUND_ANSWERED: the far host still answering past a forwarded row's bound is no silence. On the three
+# longest forward_quiet rows above every ask got a held answer up to the notice (manaflow-ai/cmux#66085: answered
+# red_not_excused 600 s before it), and each notice fired at the 1 h judgment bound (3604-3605 s), where forward_over
+# ended the hold: "no verdict has come back", then forward_settle's take-back fyi "holds it open (waiting) with no
+# verdict". Now a fresh hold past the bound sends no quiet notice (forward_hold_fresh), and the take-back's fyi names
+# the far host's last answer (land_far_hold_words). Detector: test-glaeda-gh.py
+# test_a_judgment_bound_take_back_tells_once_with_the_far_hosts_answer.
+# LAND_FORWARD_CHECKS_DONE: a forwarded row the far queue holds on checks_running is judged again once its checks
+# finish. The far row's wait sleeps to its own wake, and no check-completed event crosses the hand-off, so the near
+# side, which gets those events, takes it back and lands it again pinned under a new request id; the far queue
+# applies a new hand-off by judging it now (LAND_REREQUEST_KEEPS' comment). manaflow-ai/cmux#66126, 2026-11-30:
+# handed to cmux-cp-2 at 02:42:56Z, every check green before 03:28Z, its row still "forward_quiet_held held at
+# cmux-cp-2: checks_running (step wait_pr) waited=1977" until its owner merged it by hand at 03:25:51Z.
+# Detector: test-glaeda-gh.py test_a_forward_held_on_checks_running_is_landed_again_once_its_checks_finish.
 LAND_FORWARD_READS = 8  # one-off reads a pass asks for these rows at most (a deploy over 73 old forwards: 10 passes)
 # A cached read that never lands was the end of it: forward_quiet read=False told=False, and the row sat until the
 # give-up. 2026-11-27, two lands: manaflow-ai/cmux#60557 (53 min) and one in a private repo (~45 min) ended
@@ -18897,6 +19256,61 @@ LAND_SIGTERM_RED = ": the test process crashed (signal 15)"  # right after the u
 # (head, run); an infra red again on that rerun stops own_red as before.
 LAND_INFRA_RED = " is infra, not a verdict"  # right after the unexcused job's quoted name
 LAND_UNRELATED_KEEP = 20  # (head, run) reruns an entry remembers
+# land_unexcused: each check a red_not_excused or own_red refusal names, with why the base excuse did not match it, on
+# the land-judged log event. 2026-11-29: 350 red_not_excused land-judged events in 24 h on one lane VM carried no check
+# name, and the 7 stop notices that named one cut the judge's words short ("failure at base f663ad167bd4 (run 46045..."),
+# so the share of holds on a red the base also has could not be counted. The kinds, first match wins, from
+# base_red_excuse.py's Refused words ("other" keeps the words for a later kind):
+LAND_UNEXCUSED_KINDS = (
+    ("infra", re.compile(r"^is infra, not a verdict|^: the test process crashed \(signal 15\)")),
+    ("setup_refused", re.compile(r"was refused at setup")),
+    # The judge could not tie a ws-check commit status to the run it names (base_red_excuse.py's ws_check status read:
+    # "'ws-check' on SHA: its status (...) does not match run N's WS_CHECK_RESULT", "...: failure \"...\" names no
+    # failed steps", "...: its status links X, not a HOST Actions run", "...: an unknown status state"): a status that
+    # could not be read, not a verdict on the head. 2026-11-30: 12 of the 19 "other" rows in 24 h were these.
+    ("ws_status_unread", re.compile(r"^on [0-9a-f]{7,40}: (?:its status |failure \"|an unknown status state)")),
+    # The head's red run tested a merge ref built on an older base than the base pass it was judged against
+    # (base_red_excuse.py's "'NAME' tested a stale base: its run N merged this head into C, behind P"): merge the
+    # base and rerun, not a red of the head's own.
+    ("stale_tested_base", re.compile(r"^tested a stale base: ")),
+    # The base's newest verdict, a pass, is older than the PR's merge-base: a stale base read, re-checked later
+    # (base_red_excuse.py's "has no BASE verdict at or after this PR's merge-base yet" and ws-check's base_stale).
+    ("base_behind", re.compile(r"^has no \S+ verdict at or after this PR's merge-base"
+                               r"|^(?:(?:test|step) '[^'\n]*'(?: \(no test names\))?: )?the newest \S+ verdict, "
+                               r"a pass at \S+, is before the merge-base")),
+    ("unmapped_step", re.compile(r"does not map one to one|names no failing test|more failed tests than it names"
+                                 r"|no verdict line|names no step that reports|no test names")),
+    ("no_base_red", re.compile(r"^is not red on |^:? ?no \S+ run of its work|^is green on |not red on "
+                               r"|: passed in |failure\(s\) not on ")),
+    ("signature_mismatch", re.compile(r"failing test\(s\) pass|fail differently|fails all its failing tests"
+                                      r"|red on \S+ but ")),
+    ("status", re.compile(r"^: (?:a|pool) status ")),
+)
+LAND_UNEXCUSED_ONE = re.compile(r"\bnot excused:? (?:infra, not a verdict: )?'([^'\n]{1,200})'\s?(.*?)"
+                                r"(?=\bnot excused:? |\n|$)")
+LAND_UNEXCUSED_MAX = 8  # checks one event names; the rest are counted in unexcusedMore
+
+
+def land_unexcused(reason: str) -> tuple[list[dict], int]:
+    """Each check `reason` says is not excused, once, in order: {"name", "kind" (LAND_UNEXCUSED_KINDS or "other"),
+    "said" (the judge's words after the name, 160 chars)}, and how many more past LAND_UNEXCUSED_MAX."""
+    found: dict[str, dict] = {}
+    for m in LAND_UNEXCUSED_ONE.finditer(reason or ""):
+        name, said = m.group(1), m.group(2).strip().rstrip(";").strip()
+        if name in found:
+            continue
+        kind = next((k for k, rx in LAND_UNEXCUSED_KINDS if rx.search(said)), "other")
+        found[name] = {"name": name, "kind": kind, "said": said.lstrip(": ")[:160]}
+    rows = list(found.values())
+    return rows[:LAND_UNEXCUSED_MAX], max(0, len(rows) - LAND_UNEXCUSED_MAX)
+
+
+def land_unexcused_fields(answer: dict) -> dict:
+    """The land-judged event's unexcused (and unexcusedMore) fields: only on a refusal that names a check."""
+    if answer.get("ok"):
+        return {}
+    rows, more = land_unexcused(f"{answer.get('reason') or ''}")
+    return {"unexcused": rows, **({"unexcusedMore": more} if more else {})} if rows else {}
 
 
 def land_glob(pattern: str) -> re.Pattern:
@@ -19337,6 +19751,12 @@ LAND_PEER_SILENT_HOLD = 7200.0
 LAND_FORWARD_STATE_READS = 20
 LAND_FORWARD_STATE_TRIES = 3
 LAND_FORWARD_FYI_CLASS = "fyi"
+# A forwarded land this queue took back past its bound and landed again here tells its requester nothing it acts on:
+# the queue already did the one thing to do, and its merge or its stop (forward_no_outcome) is the next word, sent as
+# usual. Sent as an inbox fyi, each one still woke its idle requester: one host, 2026-11-28 20Z-11-29 08Z, 32 of 318
+# land wake-ups were this line alone, every one followed by no action. `glaeda-gh land status` still says "taken
+# back" (land_line); the line is logged land-notice-quiet. Leo: "not getting swamped by our own wake-ups".
+LAND_FORWARD_RELANDED_TELLS = False
 # The merged() HOWs of this queue's own merge (LAND_MERGED_ELSEWHERE_FYI): every other merge was read from a copy.
 LAND_OWN_MERGE_HOWS = frozenset({"merged pinned", "the read after its merge shows it merged"})
 
@@ -19351,10 +19771,63 @@ LAND_OWN_MERGE_HOWS = frozenset({"merged pinned", "the read after its merge show
 LAND_FAR_HEAD_MOVED_FYI = True
 
 
+# A stop or held stop notice whose PR state went unread (a quota park, a failed read, a stopReadAt kept from an unread
+# pass) and whose requester is a session on another host goes as an inbox fyi, never a wake (LAND_STOP_SETTLE could
+# not rule out a merged PR). The far row is usually an orphan: the requester's own host took the land back
+# (forward_reland) and nothing cancels the copy this host still judges. manaflow-ai/cmux#65427, 2026-11-28: handed
+# off, taken back at its pin and merged at c548df24 at home; the broker host's orphaned row kept judging old heads,
+# and 4 stops reached the requester after its merge notice, each a wake with nothing to act on (24 h of transcripts,
+# 4 of ~423 stops). Leo: "not getting swamped by our own wake-ups, our own tool calls".
+LAND_FAR_UNREAD_STOP_FYI = True
+
+
+def land_far_unread_cls(e: dict, cls: str | None) -> str | None:
+    """CLS for a stop notice of E sent with its PR state unread: an inbox fyi when E's requester is far
+    (LAND_FAR_UNREAD_STOP_FYI), else CLS unchanged."""
+    if LAND_FAR_UNREAD_STOP_FYI and land_requester_far(e):
+        return LAND_FORWARD_FYI_CLASS
+    return cls
+
+
 def land_requester_far(e: dict) -> bool:
     """Whether E's requester is a session on a known other host (land_session_host), never for an unknown one."""
     host, _ = land_session_host(str(e.get("requester") or ""))
     return LAND_FAR_HEAD_MOVED_FYI and bool(host) and host != policy_host()
+
+
+# LAND_FAR_NOTICE_SUPERSEDE: a land notice to a session on another host goes through this host's acpmux outbox and its
+# peer link, and waits there while the link is down; nothing ages it out (--within only tightens the receiver's inbox
+# wake). So every far notice goes as `--supersede glaeda-land:KEY` and `--pr N` (the newest word about a PR replaces one
+# still queued here: a stop is never delivered after the merge that ended it) and its title says when and where it was
+# written (land_notice_stamp), so a word that arrives late reads as late. cmux-cp-1 to gcp-agent-lane-17's
+# web-react-checks-reds, 2026-11-28 20:56Z..11-29 02:12Z: every glaeda-land notice cp-1 wrote (36: stops and merges, each
+# right when written) sat in cp-1's outbox and arrived FIFO at 02:24-02:38Z, 27-329 min late, while lane-17's own
+# notices arrived at 0 min: #64548's stop at 87057578 (written 20:56Z, before its 21:19Z re-pin), #65478's two own_red
+# stops then its merge, #65743's b564d45c conflict, seven "merged" words hours after the merge. The lead read them as
+# a far queue judging stale rows. Each land-notified also logs acpmux's delivery state ("queued" is still in the outbox)
+# and whether it was far, so a held peer link is counted from this log (land_notify_handed). Detector: test-glaeda-gh.py
+# test_a_far_land_notice_supersedes_its_queued_word_and_says_when_it_was_written.
+LAND_FAR_NOTICE_SUPERSEDE = True
+LAND_NOTIFY_HANDED = re.compile(r"^sent (\S+) id=(\S+)")
+
+
+def land_notify_far(to: str) -> bool:
+    """Whether notice target TO (HOST/SESSION) is a session on a known other host, so the notice waits in this host's
+    outbox while the peer link is down (LAND_FAR_NOTICE_SUPERSEDE)."""
+    host, _ = land_session_host(str(to or ""))
+    return LAND_FAR_NOTICE_SUPERSEDE and bool(host) and host != policy_host()
+
+
+def land_notice_stamp(at: float) -> str:
+    """The title suffix of a far notice written at AT: ` (as of HH:MMZ, HOST)` (LAND_FAR_NOTICE_SUPERSEDE)."""
+    return f" (as of {dt.datetime.fromtimestamp(at, dt.timezone.utc).strftime('%H:%MZ')}, {policy_host()})"
+
+
+def land_notify_handed(stdout: str | None, far: bool) -> dict:
+    """The land-notified fields for acpmux's first line `sent STATE id=ID ...`: its delivery state and id, and far
+    when the target is on another host; {} for neither (an older acpmux, a near send)."""
+    m = LAND_NOTIFY_HANDED.match(str(stdout or ""))
+    return {**({"state": m.group(1), "id": m.group(2)} if m else {}), **({"far": True} if far else {})}
 
 
 def land_session_lane(name: str) -> str:
@@ -19471,6 +19944,13 @@ def land_requester_from(given: str | None) -> tuple[str, str]:
     elif far and "/" not in name:
         return f"{far}/{name}", source  # a bare --notify NAME over reach: the caller's host
     return (name if "/" in name else f"{policy_host()}/{name}"), source
+
+
+# The last line of a queued, unfinished land whose requester the land queue tells when it merges or stops: acpmux drops
+# the exit-0 end of a background task whose output ends with it (cmux `hub/bg_handoff.rs`), so the request
+# costs no wake of its own. One lane VM's 24 h (2026-11-28): 122 of 1,374 task-end wakes were land-request
+# ends. Leo: "not getting swamped by our own wake-ups, our own tool calls".
+LAND_HANDED_OFF = "acpmux: handed off: the land queue tells you when it merges or stops"
 
 
 def land_no_requester_note() -> str:
@@ -19701,21 +20181,23 @@ LAND_LANDER_VERDICT = re.compile(r"autoland\s*/\s*verdict$", re.IGNORECASE)
 
 def land_update_held(data: dict, head: str) -> bool:
     """Whether a base merge at HEAD waits for checks still running there: land_checks_running less another lander's
-    pending verdict (LAND_LANDER_VERDICT's comment). A truncated rollup's pending statuses past page one have no
-    names here, so they still hold it."""
+    pending verdict (LAND_LANDER_VERDICT's comment). A truncated rollup's statuses are read from the commit's own list
+    (commit_statuses); a copy without it still holds on any pending status past page one, which it cannot name."""
     if not land_checks_running(data, head):
         return False
     if land_runs_running(data, head):
         return True
     counts = data.get("checkCounts")
-    if data.get("checksTruncated") and isinstance(counts, dict) \
+    every = data.get("statusesAll")
+    if data.get("checksTruncated") and not isinstance(every, list) and isinstance(counts, dict) \
             and sum(n for state, n in (counts.get("statuses") or {}).items() if state in COUNT_PENDING) > 0:
-        return True
+        return True  # an older copy, with no status list: the pending statuses past page one have no names
+    statuses = every if data.get("checksTruncated") and isinstance(every, list) else data.get("checks") or []
     return any(not c.get("workflow") and "id" not in c
                and str(c.get("status") or "").upper() not in ("COMPLETED", "")
                and not (isinstance(c.get("description"), str) and LAND_GATE_SAID.search(c["description"]))
                and not LAND_LANDER_VERDICT.search(str(c.get("name") or "").strip())
-               for c in data.get("checks") or [])
+               for c in statuses)
 
 
 # A deferred check says in its own description which label starts it: "Cheap tier: this check runs when ready-to-land
@@ -19805,7 +20287,9 @@ def land_step_named(out: str) -> dict | None:
         return {"kind": "update_branch"}
     wait = LAND_STEP_NEXT_WAIT.search(text)
     if wait:
-        return {"kind": "wait_pr", "timeout_s": float(wait.group(1)) if wait.group(1) else LAND_WAIT_DEFAULT}
+        until = LAND_COMMAND_UNTIL.search(wait.group(0))
+        return {"kind": "wait_pr", "timeout_s": float(wait.group(1)) if wait.group(1) else LAND_WAIT_DEFAULT,
+                "until": until.group(1) if until else "done"}
     return None
 
 
@@ -19819,7 +20303,10 @@ def land_fingerprint(cache: dict | None) -> str:
     data = (cache or {}).get("data") or {}
     if not data:
         return ""
-    checks = sorted((str(c.get("workflow") or ""), str(c.get("name") or ""), str(c.get("status") or ""),
+    # A check's status is read as finished or not: queued -> in progress -> (waiting) is no change in any verdict
+    # (land_judge treats each as "still running"), so it must not wake a judgment; its conclusion still does.
+    checks = sorted((str(c.get("workflow") or ""), str(c.get("name") or ""),
+                     "done" if str(c.get("status") or "").upper() == "COMPLETED" else "pending",
                      str(c.get("conclusion") or "")) for c in data.get("checks") or [])
     doc = [data.get("headRefOid"), data.get("state"), data.get("mergeable") == "CONFLICTING", checks]
     if data.get("checksTruncated"):
@@ -20690,6 +21177,7 @@ class LandQueue:
                  feed_done: Callable[[str, str], float | None] | None = None,
                  checks_done: Callable[[str, str], bool | None] | None = None,
                  rollup_nodes: Callable[[str, str], list[dict] | None] | None = None,
+                 rollup_settled: Callable[[str, str], bool | None] | None = None,
                  create_pause: Callable[[float], float] = land_create_pause_until,
                  settle: Callable[[str, str, float], None] | None = None) -> None:
         # (key, merge sha, when) -> write MERGED into the PR's cache entry at this queue's own merge (LAND_MERGE_SETTLES_CACHE)
@@ -20699,6 +21187,9 @@ class LandQueue:
         # (key, head) -> the controller's green rollup of the head as land_judge's nodes, else None (LAND_ROLLUP_JUDGE)
         self.rollup_nodes = rollup_nodes or (lambda key, sha: None)
         self.rollup_seen: dict[tuple[str, str], tuple[float, list[dict] | None]] = {}
+        # (key, head) -> whether the rollup rollup_nodes just asked is settled (LAND_ROLLUP_SETTLED); kept beside it
+        self.rollup_settled = rollup_settled or (lambda key, sha: None)
+        self.settled_seen: dict[tuple[str, str], bool | None] = {}
         # (key, head) -> when the feed last said a check finished at the head, and whether the controller's rollup
         # shows every check run there completed (LAND_EVENT_JUDGE). None: no feed here, so no event judges.
         self.feed_done = feed_done or (lambda key, sha: None)
@@ -21115,7 +21606,16 @@ class LandQueue:
             # when it was given: an override answers a checks_stuck verdict reached before it (land_override_carries)
             if fresh or previous_override != e["override"]:
                 e["overrideAt"] = self.now if e["override"] else None
-        if e.get("state") == "waiting" and not fresh and not pin_changed and e.get("override") == previous_override \
+        handoff = bool(req.get("handoff")) or str(rid or "").startswith(LAND_HANDOFF_REQUEST_PREFIX)
+        wait_kind = str((e.get("wait") or {}).get("kind") or "")
+        if e.get("state") == "waiting" and not fresh and wait_kind not in LAND_REREQUEST_KEEPS \
+                and (pin_changed or handoff and wait_kind != "head_change"):
+            # LAND_REREQUEST_KEEPS' comment: a hand-off, or a request at a new pin, is judged now, whatever the
+            # open row was waiting for; its earlier wait was about another head or another ask.
+            e.update(state="queued", wait=None, wakeAt=None, dueAt=self.now)
+            self.history(e, "rerequest_requeued", kind=wait_kind or None, pin=pin[:12] or None,
+                         handoff=True if handoff else None)
+        elif e.get("state") == "waiting" and not fresh and not pin_changed and e.get("override") == previous_override \
                 and (e.get("wait") or {}).get("kind") in ("pr", "run"):
             # A plain re-request of a row waiting on the PR or a run is news to its wait: it wakes now and is judged
             # again, not left to the wait's timer (glaeda#2744: two same-pin re-requests left a green PR waiting out
@@ -22018,9 +22518,48 @@ class LandQueue:
         """Under the lock. Whether the far host's last answer holds forwarded E open (forwardHeld, one of
         LAND_FORWARD_OPEN) since its newest hand-off, fresh within the ask bound forward_follow trusts, and E is not
         past its own bound (forward_over): that queue's bounds end it and it tells the requester (LAND_FORWARD_QUIET_HELD)."""
+        return self.forward_hold_fresh(e) and not self.forward_over(e)
+
+    def forward_hold_fresh(self, e: dict) -> bool:
+        """Under the lock. Whether the far host answered forwarded E held open (forwardHeld) since its newest hand-off,
+        within the ask bound forward_follow trusts, past E's own bound or not."""
         held = float((e.get("forwardHeld") or {}).get("at") or 0)
-        return held > 0 and held >= self.forwarded_since(e) and not self.forward_over(e) \
+        return held > 0 and held >= self.forwarded_since(e) \
             and self.now - held <= 2 * LAND_FORWARD_ASK_EVERY + LAND_FORWARD_LOOK_EVERY
+
+    def forward_last_hold(self, e: dict, since: float, to: str) -> str:
+        """Under the lock. ", its last answer (N min ago): held at HOST: CODE (...)" when the far host answered forwarded
+        E held open since its newest hand-off and has stopped answering (LAND_FORWARD_LAST_HOLD), else ""."""
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        at = float(held.get("at") or 0)
+        if not held or at < since:
+            return ""
+        return f", its last answer ({round((self.now - at) / 60)} min ago): {land_far_hold_words(held, to)}"
+
+    def forward_checks_done(self, e: dict) -> bool:
+        """Under the lock. Whether forwarded E's far host last held it waiting on its checks (forwardHeld code
+        checks_running) and, at its pin, a check-completed event came after that verdict and the controller's rollup
+        shows every check finished (LAND_FORWARD_CHECKS_DONE). Once per event (forwardChecksDone)."""
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        pin = self.forward_pin(e)
+        if held.get("code") != "checks_running" or not SHA40.fullmatch(pin) \
+                or float(held.get("at") or 0) < self.forwarded_since(e):
+            return False
+        at = self.feed_done(e["key"], pin)
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            return False
+        judged = float(held.get("judgedAt") or 0)
+        seen = float((e.get("forwardChecksDone") or {}).get("event") or 0)
+        if at <= judged or at <= seen:
+            return False
+        e["forwardChecksDone"] = {"event": at, "head": pin, "at": self.now}
+        self.save(e)
+        if self.checks_done(e["key"], pin) is not True:
+            return False
+        self.count("forward_checks_done")
+        self.history(e, "forward_checks_done", head=pin[:12], lag=round(max(0.0, self.now - at), 1),
+                     to=str(e.get("forwardedTo") or ""))
+        return True
 
     def forward_pin(self, e: dict) -> str:
         """The head E was handed off at (its pin), lowercased."""
@@ -22217,6 +22756,8 @@ class LandQueue:
                 log({"event": "land-forward-quiet-held", "key": key, "to": to, "waited": round(self.now - since),
                      "held": (e.get("forwardHeld") or {}).get("state")})
             return
+        if not moved and self.forward_hold_fresh(e) and self.forward_over(e):
+            return  # LAND_FORWARD_BOUND_ANSWERED: still answered, past its bound: forward_settle's take-back tells
         seen = f"the PR still reads open at {live[:12]}" if live else "the PR still reads open"
         nxt = f"glaeda-gh land {e['repo']}#{e['number']}" + (f" --sha {live}" if SHA40.fullmatch(live) else "")
         e["forwardQuiet"] = {"since": since, "at": self.now, "to": to, "head": head, "read": bool(read),
@@ -22237,7 +22778,8 @@ class LandQueue:
                     f"come back: {why}: {nxt}")
         else:
             text = (f"glaeda land: {self.url(e)} was handed to {to} {mins} min ago"
-                    + (f" at {head[:12]}" if head else "") + f" and no verdict has come back ({seen}); "
+                    + (f" at {head[:12]}" if head else "") + f" and no verdict has come back ({seen})"
+                    + self.forward_last_hold(e, since, to) + "; "
                     f"`glaeda-gh land status` on {to} says where it is, or queue it again: {nxt}")
         self.notify(e, e.get("requester") or "", text,
                     cls=LAND_FORWARD_FYI_CLASS)  # an inbox fyi, never a blocker (notice-flood.md rule 1)
@@ -22725,6 +23267,13 @@ class LandQueue:
         # 3: past the give-up a moved pin is forward_settle's to stop, as an fyi
         if state == "OPEN" and not past and self.stop_moved_pin(e, c, data):
             return False
+        if state == "OPEN" and not past and not over and self.forward_checks_done(e):
+            # LAND_FORWARD_CHECKS_DONE: the far queue holds it on checks_running and every check at the pin has
+            # finished since: landed again here, pinned, under a new request id, so the far queue judges it now
+            self.forward_reland(e, self.forward_pin(e), host, executor,
+                                why=f"{host} held it checks_running; its checks at the pin finished since: "
+                                    f"landed here again, pinned, to be judged now")
+            return False
         if isinstance(answer, dict) and self.forward_answered(e, answer, host, since, c, executor) \
                 and not (over and e["state"] == LAND_FORWARDED and e.get("forwardHeld")):
             return False  # ended, re-sent, or held open inside its bound; past it a hold holds nothing
@@ -23030,6 +23579,9 @@ class LandQueue:
         bound_s = self.forward_bound_s(e)  # before handedOff is dropped below
         held_s = round(self.now - float(b.get("at") or self.now))
         far = str(b.get("far") or (e.get("forwardHeld") or {}).get("state") or "no answer")
+        last = dict(e.get("forwardHeld") or {}) if isinstance(e.get("forwardHeld"), dict) else {}
+        said = land_far_hold_words(last, host) if last.get("code") or last.get("mergeable") \
+            else f"{host} still holds it open ({far}) with no verdict"  # LAND_FORWARD_BOUND_ANSWERED
         n = int((e.get("forwardRelanded") or {}).get("n") or 0) + 1
         # the row's gen in the id: a re-land after a repair that cleared forwardRelanded (n back to 1) is a new request,
         # never the id an earlier re-land used. cosmic-gray, 2026-11-25 08:15Z: 20 reopened rows re-landed under their
@@ -23062,12 +23614,12 @@ class LandQueue:
              "executor": executor, **({"bound": True, "far": far, "held": held_s} if bound else {})})
         if bound:
             self.notify(e, e.get("requester") or "",
-                        f"glaeda land: {self.url(e)} was handed to {host} {held_s / 3600:.1f} h ago and {host} still "
-                        f"holds it open ({far}) with no verdict, past the {bound_s / 3600:.0f} h bound "
+                        f"glaeda land: {self.url(e)} was handed to {host} {held_s / 3600:.1f} h ago and {said}, "
+                        f"past the {bound_s / 3600:.0f} h bound "
                         f"of a forwarded land: taken back and landed again, pinned at {head[:12]}. `glaeda-gh land "
                         f"status {key_name(e['key'])}` follows it; if it again gets no verdict within "
                         f"{LAND_FORWARD_GIVE_UP / 3600:.0f} h it stops forward_no_outcome",
-                        cls=LAND_FORWARD_FYI_CLASS)  # an inbox fyi, never a blocker (notice-flood.md rule 1)
+                        cls=LAND_FORWARD_FYI_CLASS, wake=LAND_FORWARD_RELANDED_TELLS)
 
     def forward_give_up(self, e: dict, state: str, host: str, executor: bool, why: str) -> None:
         """Under the lock. A forwarded E nothing could end or land again (forward_settle) stops forward_no_outcome,
@@ -23703,11 +24255,15 @@ class LandQueue:
         log({"event": "land-notice-held", "key": e["key"], "kind": held.get("kind"),
              "code": str((e.get("stop") or {}).get("code") or "")})
 
-    def send_held(self, e: dict, held: dict) -> None:
-        """Under the lock. Send a stop's held notice, its PR read and not over (or unreadable)."""
+    def send_held(self, e: dict, held: dict, unread: bool = False) -> None:
+        """Under the lock. Send a stop's held notice, its PR read and not over (or UNREAD: unreadable, as a far
+        requester's fyi, land_far_unread_cls)."""
         e.pop("stopNotice", None)
         self.save(e)
-        self.notify(e, e.get("requester") or "", str(held.get("msg") or ""), cls=held.get("cls") or None)
+        cls = held.get("cls") or None
+        if unread:
+            cls = land_far_unread_cls(e, cls)
+        self.notify(e, e.get("requester") or "", str(held.get("msg") or ""), cls=cls)
 
     def stop_settle_due(self, e: dict) -> bool:
         """Under the lock. Whether stopped E's PR state is read now (stops_settle): a notice waits on it, or the row
@@ -23747,7 +24303,7 @@ class LandQueue:
                             self.save(e)
                     elif parked:
                         if e.get("stopNotice"):  # sent unread: a park may outlast any wait for its read
-                            self.send_held(e, e["stopNotice"])
+                            self.send_held(e, e["stopNotice"], unread=True)
                     else:
                         due.append(key)
             except Exception as error:  # noqa: BLE001  one bad entry must not stop the others
@@ -23796,7 +24352,7 @@ class LandQueue:
             log({"event": "land-stop-state-unread", "key": e["key"], "why": land_trim(why, 160)})
         held = e.get("stopNotice")
         if held:
-            self.send_held(e, held)
+            self.send_held(e, held, unread=not state)
         else:
             self.save(e)
 
@@ -23875,7 +24431,10 @@ class LandQueue:
                     log({"event": "land-unlabel-kept", "key": key, "added": added, "ended": ended})
                     continue
                 argv = land_unlabel_args(str(e["repo"]), str(e["number"]), self.broker_client())
-                got = self.call([gh, *argv], LAND_GH_DEADLINE, None)
+                # The row's lane, as every land write names one: a lane VM's lane-gh refuses a lane-less pr_edit before
+                # the broker sees it ("lease acquisition requires a lane session"). Sent with none, a lane VM's queue failed
+                # every removal (2026-12-01; the stored why kept only the error's tail, lane-gh's tool list). Detector: test_unlabel_on_a_lane_vm_names_the_rows_lane.
+                got = self.call([gh, *argv], LAND_GH_DEADLINE, None, extra=self.lane_env(e))
                 said = f"{got.stderr or ''} {got.stdout or ''}"
                 gone = got.returncode == 0 or "404" in said or "Label does not exist" in said
                 with self.lock:
@@ -24875,6 +25434,13 @@ class LandQueue:
                     self.count("rollup_ready")
                     self.history(e, "rollup_ready", head=head[:12])
                     self.save(e)
+            elif kind == "pr" and self.rollup_settled_ready(e, head):
+                # not green, but nothing land_judge waits for is unfinished (LAND_ROLLUP_SETTLED): it judges live now
+                if self.judge(e, head, fp, counts=False, why="rollup_settled"):
+                    e["rollupReady"] = {"head": head, "at": self.now}
+                    self.count("rollup_settled")
+                    self.history(e, "rollup_settled", head=head[:12])
+                    self.save(e)
             elif kind != "pr" or w.get("sha") != head:
                 self.wait_running(e, head, fp)
             elif w.get("rerun"):
@@ -25257,6 +25823,21 @@ class LandQueue:
             return False
         return self.rollup_green(e["key"], head) is not None
 
+    def rollup_settled_ready(self, e: dict, head: str) -> bool:
+        """rollup_ready's ask, for a head the controller does not call green but whose rollup is settled: nothing
+        land_judge waits for is unfinished there (LAND_ROLLUP_SETTLED). The same bounds: once per head per
+        LAND_VERDICT_KEEP (rollupReady), and only after the feed showed something for the PR since the last verdict.
+        No ask of its own: it reads what rollup_green's last ask said (settled_seen)."""
+        last = e.get("rollupReady") or {}
+        if not head or (last.get("head") == head and self.now - float(last.get("at") or 0) < LAND_VERDICT_KEEP):
+            return False
+        at = (e.get("explain") or {}).get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and self.feed_quiet(e["key"], head, at):
+            return False
+        if self.rollup_green(e["key"], head) is not None:
+            return False  # rollup_ready's
+        return self.settled_seen.get((e["key"], str(head).lower())) is True
+
     def feed_holds(self, e: dict, head: str) -> bool:
         """True while E's last wait verdict at HEAD (feedVerdict) still stands because the webhook feed delivered nothing
         for the PR, its head or its branch since that judgment started (feed_quiet), within LAND_FEED_QUIET_MAX of it:
@@ -25617,6 +26198,14 @@ class LandQueue:
         if len(self.rollup_seen) > 4096:
             self.rollup_seen = {kk: v for kk, v in self.rollup_seen.items() if self.now - v[0] < LAND_ROLLUP_SEEN_TTL}
         self.rollup_seen[k] = (self.now, nodes)
+        settled_seen = getattr(self, "settled_seen", None)  # (a stand-in queue may keep none)
+        if settled_seen is not None:
+            if len(settled_seen) > 4096:
+                settled_seen.clear()
+            try:
+                settled_seen[k] = True if nodes is not None else self.rollup_settled(key, k[1])
+            except Exception:  # noqa: BLE001  a trigger only: the timer and the copy paths stand
+                settled_seen[k] = None
         return nodes
 
     def github_snapshot(self, key: str, sha: str) -> tuple[dict | None, str]:
@@ -26459,7 +27048,13 @@ class LandQueue:
                       f"glaeda-gh land {e['repo']}#{e['number']} --sha {sha}")
             return False
         mine = (e.get("snapshotWait") or {}).get("sha") == sha
-        if not mine and not room:
+        if why in LAND_EVENT_LIVE:
+            # an event says the checks just finished: land_judge reads them live now, rather than after a snapshot
+            # wait (LAND_SNAPSHOT_WAIT) for a read that shows the same thing (LAND_EVENT_JUDGE, LAND_ROLLUP_SETTLED)
+            if e.pop("snapshotWait", None) is not None:
+                self.save(e)
+            self.snapshot_waiting.discard(e["key"])
+        elif not mine and not room:
             waits = self.snapshot(e["key"], sha)[1] == "wait"
             if free and waits and self.room_starved(e, sha):
                 waits = False  # judged live on the free worker, as a wait that ran out is (snapshot_wait)
@@ -26553,11 +27148,14 @@ class LandQueue:
                         if k not in LAND_ENV_TAGS and k != LAND_NOMINATED_ENV})
         env.update(LAND_ENV_TAGS)
         if e is not None:
-            lane = land_lane(e) or (LAND_QUEUE_LANE if self.broker_client() else "")
-            if lane:
-                env[LAND_LANE_ENV] = lane
+            env.update(self.lane_env(e))
             env.update(land_nominated_env(e))  # every step's gh (the merge's land_judge) judges under the nominating path
         return env
+
+    def lane_env(self, e: dict) -> dict[str, str]:
+        """{LAND_LANE_ENV: the lane E's writes name} (land_lane; on a broker host, else the queue's own), or {}."""
+        lane = land_lane(e) or (LAND_QUEUE_LANE if self.broker_client() else "")
+        return {LAND_LANE_ENV: lane} if lane else {}
 
     @staticmethod
     def _run_real(argv: list[str], timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess:
@@ -26930,14 +27528,19 @@ class LandQueue:
                          due=True if unmoved and why in LAND_JUDGE_DUE else None, train=train)
             log({"event": "land-judged", "key": e["key"], "took_s": took, "head": head[:12],
                  "code": str(answer.get("code") or ("ok" if answer.get("ok") else "")), "step": act.get("kind"),
-                 "why": why or None, "from": judging.get("from") or None, **({"train": train} if train else {})})
+                 "why": why or None, "from": judging.get("from") or None, **({"train": train} if train else {}),
+                 **land_unexcused_fields(answer)})
             self.note_feed_verdict(e, answer, act, head, judging.get("at"))
             self.note_judge_update(e, answer, head)
             reason = str(answer.get("reason") or "")
-            if str(answer.get("code") or "") == "quota" or LAND_QUOTA_REFUSAL.search(reason) \
+            label_quota = str(answer.get("code") or "") in LAND_LABEL_WRITE_CODES \
+                and LAND_LABEL_WRITE_QUOTA.search(reason)
+            if str(answer.get("code") or "") == "quota" or LAND_QUOTA_REFUSAL.search(reason) or label_quota \
                     or str(answer.get("code") or "") in LAND_UNREAD_CODES and LAND_UNREAD_QUOTA.search(reason):
-                self.park_quota(e, f"{answer.get('reason') or ''} {answer.get('next') or ''}",
-                                host=not LAND_JOB_QUOTA.search(reason))
+                # a label write refused for quota parks its own row only (LAND_LABEL_WRITE_QUOTA): one PR's write
+                self.park_quota(e, label_quota.group(0) if label_quota
+                                else f"{answer.get('reason') or ''} {answer.get('next') or ''}",
+                                host=not (label_quota or LAND_JOB_QUOTA.search(reason)))
                 return  # the login's state, not the PR's: no step, no streak
             e.pop("quotaRefusals", None)
             if (answer.get("code") == "unreadable" and act.get("kind") == "retry"
@@ -27013,6 +27616,32 @@ class LandQueue:
             return
         e["updateSent"] = {"head": head, "at": self.now, "by": "land_judge"}
         self.history(e, "update_by_judge", head=head[:12])
+
+    def note_update(self, e: dict, head: str, again: str, data: dict | None, needs: list[str] | None, code: str = "",
+                    force: bool = False, named: bool = False) -> None:
+        """Under the lock: the update about to be sent at HEAD, kept on E (ownUpdates, LAND_OWN_UPDATES_KEEP's comment)
+        and counted; AGAIN (land_update_again_kind) says it is a second base merge, also kept in history."""
+        x = e.get("explain") if isinstance(e.get("explain"), dict) else {}
+        judged = str(x.get("head") or "").lower() == str(head or "").lower()
+        green = check_verdict(data or {}, "green", self.now) == EXIT_OK \
+            if str((data or {}).get("headRefOid") or "").lower() == str(head or "").lower() else None
+        rec = {"at": round(self.now, 3), "head": str(head or "")[:12], "again": again,
+               "code": str(code or (x.get("code") if judged else "") or ""), "green": green,
+               "needs": [land_trim(str(n), 120) for n in needs or [] if str(n)][:4], "named": bool(named),
+               "force": bool(force), "reason": land_trim(str(x.get("reason") or ""), 300) if judged else ""}
+        keep = e.get("ownUpdates") if isinstance(e.get("ownUpdates"), list) else []
+        e["ownUpdates"] = [*keep, rec][-LAND_OWN_UPDATES_KEEP:]
+        self.count("update_sent")
+        if not again:
+            return
+        self.count("update_again")
+        if green:
+            self.count("update_again_green")
+        self.history(e, "update_again", head=rec["head"],
+                     why="the base moved during this update's CI" if again == "own"
+                     else "the head is already a merge another step made",
+                     kind=again, code=rec["code"], green="yes" if green else "no" if green is False else "unread",
+                     needs=", ".join(rec["needs"])[:200], reason=rec["reason"][:200])
 
     def unjudgeable_here(self, e: dict, answer: dict, act: dict, head: str) -> str:
         """Under the lock: why this lane VM should hand E at HEAD to the broker host's land queue instead of judging it
@@ -27352,10 +27981,18 @@ class LandQueue:
             self.do_merge(e, head, {**answer, "ok": True, "via": "override_waited",
                                     "action": {"v": 1, "kind": "merge", "sha": head}})
             return
-        if (kind in LAND_OVERRIDE_PIN_KINDS or land_train_retry(act)) and land_override_pinned(e, head):
+        pin_wait = land_override_pin_running_left(e, head, (self.cache_of(e["key"]) or {}).get("data") or {}) \
+            if (kind in LAND_OVERRIDE_PIN_KINDS or land_train_retry(act)) else None
+        if pin_wait:
+            # LAND_OVERRIDE_PIN_RUNNING's comment: the broker refused the pinned merge for checks still running that
+            # the override does not name, and some still run: this step (a wait on them) is taken as for any row
+            with self.lock:
+                self.history(e, "override_pin_waits", head=head[:12], running=land_trim(", ".join(pin_wait), 200))
+        elif (kind in LAND_OVERRIDE_PIN_KINDS or land_train_retry(act)) and land_override_pinned(e, head):
             # LAND_OVERRIDE_PIN_KINDS' and land_train_retry's comments: the pinned merge carrying the override, once per
-            # head
-            if (e.get("overridePinMerge") or {}).get("head") == head:
+            # head (again once the checks the broker named running have finished: LAND_OVERRIDE_PIN_RUNNING)
+            tried = e.get("overridePinMerge") or {}
+            if tried.get("head") == head and not land_override_pin_resend(tried):
                 with self.lock:
                     self.stop(e, "pinned_override_refused",
                               f"the pinned merge carrying the override was already tried at {head[:12]} and refused "
@@ -27365,9 +28002,10 @@ class LandQueue:
                               f"--match-head-commit {head} with LAND_JUDGE_OVERRIDE set")
                 return
             with self.lock:
-                e["overridePinMerge"] = {"head": head, "at": self.now}
+                tries = int(tried.get("tries") or 1) + 1 if tried.get("head") == head else 1
+                e["overridePinMerge"] = {"head": head, "at": self.now, "tries": tries}
                 self.history(e, "override_merge", code=str(answer.get("code") or kind), head=head[:12],
-                             carried="pinned", **land_override_history(e))
+                             carried="pinned", **({"tries": tries} if tries > 1 else {}), **land_override_history(e))
                 self.save(e)
             self.do_merge(e, head, {**answer, "ok": True, "via": "override_pinned",
                                     "action": {"v": 1, "kind": "merge", "sha": head}})
@@ -27389,6 +28027,9 @@ class LandQueue:
             if (str(answer.get("code") or "") == "conflicts_base" or cls == "conflict") and self.base_merge_first(
                     e, head, "base", land_reason(why), land_trim(nxt or answer.get("next"))):
                 return  # LAND_BASE_MERGE_FIRST's comment: merged here and waiting, or stopped naming the hunks
+            if (str(answer.get("code") or "") == "pin_skew" or cls == "pin_skew") and self.base_merge_first(
+                    e, head, "pin_skew", land_reason(why), land_trim(nxt or answer.get("next"))):
+                return  # LAND_PIN_SKEW_REPIN's comment: merged and repinned here, or stopped as before
             if cls == "ci_never_ran" and land_own_head_at(e, head) is None and self.base_merge_first(
                     e, head, "ci_start", land_reason(why), land_trim(nxt or answer.get("next"))):
                 return  # a head nothing of this land made (a retarget's): a pushed base merge starts its CI
@@ -28051,6 +28692,12 @@ class LandQueue:
                       f"start that run on its own; no base merge pushed here to start it: {union_why})",
                       str(tried.get("next") or ""))
             return
+        if kind == "pin_skew":
+            # LAND_PIN_SKEW_REPIN's comment: the merge conflicted (the PR's own edit of a pinned file or its pin) or no
+            # pin was left to repin: the old stop, the PR's owner merges main and repins by hand.
+            self.stop(e, "pin_skew", f"{said}; not merged and repinned here: {union_why}",
+                      str(tried.get("next") or ""), detail=detail)
+            return
         if kind == "update_noop" and not tried.get("conflicts"):
             # LAND_UPDATE_LOCAL's comment: the local base merge after an update-branch that made no new head could
             # not be made or pushed here (another lane's branch, a refused push): the old stop, with that reason.
@@ -28107,13 +28754,16 @@ class LandQueue:
         e["streak"] = None
         last = e.get("stepTransient") or {}
         n = int(last.get("count") or 0) + 1 if last.get("head") == head else 1
-        e["stepTransient"] = {"head": head, "kind": "base_merge", "count": n, "at": self.now}
-        if kind in LAND_GITHUB_CONFLICT_KINDS and n >= LAND_CONFLICT_FETCH_STOP:
+        ran = int(last.get("fetchFailed") or 0) if last.get("head") == head else 0
+        if land_fetch_ran(why):
+            ran += 1
+        e["stepTransient"] = {"head": head, "kind": "base_merge", "count": n, "fetchFailed": ran, "at": self.now}
+        if kind in LAND_GITHUB_CONFLICT_KINDS and ran >= LAND_CONFLICT_FETCH_STOP:
             # LAND_CONFLICT_FETCH_STOP's comment: GitHub already reads a conflict and this host cannot fetch to try
             # its own merge: the conflict stop, which reaches the owner (LAND_OWNER_REMIND), not "next: none".
             self.stop(e, "conflict", f"GitHub reads {head[:12]} as conflicting with its base ({kind}: "
                       f"{land_trim(said, 160)}), and the local base merge that settles .gitattributes-only "
-                      f"conflicts could not be tried here {n} times in a row: {land_trim(why, 200)}",
+                      f"conflicts could not be fetched here {ran} times at this head: {land_trim(why, 200)}",
                       f"merge the base into {key_name(e['key'])} by hand, resolve the conflicts and push "
                       f"(gh pr checkout {key_name(e['key']).partition('#')[2]} -R {e['repo']}; git merge "
                       f"origin/<its base>; git push), then re-land it pinned to the new head")
@@ -28318,6 +28968,10 @@ class LandQueue:
         tree, why = self.union_one_key(gitdir, tree, paths, head, base_sha)
         if why:
             return "", "", "", why
+        if str(e["unionMerge"].get("kind") or "") == "pin_skew":
+            tree, why = self.union_repin(gitdir, tree, base_sha)
+            if why:
+                return "", "", "", why
         base_tree = (self.union_git(gitdir, "rev-parse", f"{base_sha}^{{tree}}").stdout or "").strip()
         if SHA40.fullmatch(base_tree) and base_tree == tree:
             # LAND_ZERO_DIFF: the merge resolves to the base's own tree, so the merge commit (and the land after it)
@@ -28331,7 +28985,8 @@ class LandQueue:
         why_here = {"base": "land_judge read the PR as conflicting with its base",
                     "ci_start": "the repo's own CI never ran at the head (a retarget or a push no workflow saw)",
                     "merge": "GitHub's merge refused a merge conflict",
-                    "update_noop": "GitHub's update-branch made no new head (LAND_UPDATE_LOCAL)"}.get(
+                    "update_noop": "GitHub's update-branch made no new head (LAND_UPDATE_LOCAL)",
+                    "pin_skew": "land_judge refused a frozen pin main changed (LAND_PIN_SKEW_REPIN)"}.get(
             kind, "GitHub's update-branch refused a merge conflict")
         msg = (f"Merge branch '{base}' into {branch}\n\nglaeda land: {why_here}; "
                + (f"git's merge conflicted only in {LAND_HOOK_PIN_DISK}'s hook pins, settled as {base}'s pins then "
@@ -28340,6 +28995,10 @@ class LandQueue:
                   f"({land_trim(', '.join(paths), 300)}), merged here honoring them."
                   if paths else "git merges the two cleanly, so it was merged here."))
         parents = ["-p", head, "-p", base_sha]
+        if kind == "pin_skew" and self.union_git(gitdir, "merge-base", "--is-ancestor", base_sha, head).returncode == 0:
+            parents = ["-p", head]  # the head already holds the base: one commit on its own tree, the repin
+            msg = (f"Repin after merging {base} into {branch}\n\nglaeda land: {why_here}; the head already holds "
+                   f"{base} {base_sha[:12]}, so this commit only recomputes the pins of the pinned files it changes.")
         if kind == "ci_start" and self.union_git(gitdir, "merge-base", "--is-ancestor", base_sha, head).returncode == 0:
             # The head already holds the base: a merge would be a no-op, so one commit on the head's own tree is what
             # starts the repo's CI (the step ci_never_ran names, an empty commit, made here).
@@ -28378,6 +29037,57 @@ class LandQueue:
             return ""
         out, why = self.union_write(gitdir, tree, {LAND_HOOK_PIN_DISK: text})
         return "" if why else out
+
+    def union_repin(self, gitdir: str, tree: str, base: str) -> tuple[str, str]:
+        """(TREE with every pin in machines/twins/NAME.json recomputed to the sha256 of tools/NAME in TREE, "") or
+        ("", why not) (LAND_PIN_SKEW_REPIN). Only a pin whose hash no longer matches its file is rewritten, and only
+        its "sha256" value: a pin is a hash of bytes, and the merge of main left the pinned file's merged bytes here
+        under the old hash. A file the PR itself changed (its merged blob is not BASE's) is never repinned: that pin is
+        the review gate on the PR's own edit. Writes only objects into this host's union mirror, through a scratch index."""
+        listed = self.union_git(gitdir, "ls-tree", "-r", "--name-only", tree, "--", "machines/twins/")
+        if listed.returncode != 0:
+            return "", f"git ls-tree of machines/twins failed: {land_trim(listed.stderr or '', 160)}"
+        fixed: dict[str, str] = {}
+        for pin in sorted(p for p in (listed.stdout or "").splitlines() if p.endswith(".json")):
+            doc = self.union_git(gitdir, "cat-file", "blob", f"{tree}:{pin}")
+            name = f"tools/{pin.rpartition('/')[2][:-5]}"
+            body = self.union_git(gitdir, "cat-file", "blob", f"{tree}:{name}")
+            mine = self.union_git(gitdir, "rev-parse", f"{tree}:{name}", f"{base}:{name}")
+            if mine.returncode != 0 or len(set((mine.stdout or "").split())) != 1:
+                continue  # the PR's own edit of the pinned file (or no copy on the base): the pin stays its gate
+            if doc.returncode != 0 or body.returncode != 0 or "\r" in (body.stdout or ""):
+                continue  # a twin with no tools/ copy (homed elsewhere) or bytes this read cannot hash: not ours
+            try:
+                old = json.loads(doc.stdout or "").get("sha256")
+            except (ValueError, AttributeError):
+                continue
+            new = hashlib.sha256((body.stdout or "").encode("utf-8")).hexdigest()
+            if isinstance(old, str) and re.fullmatch(r"[0-9a-f]{64}", old) and old != new \
+                    and (doc.stdout or "").count(f'"sha256": "{old}"') == 1:
+                fixed[pin] = (doc.stdout or "").replace(f'"sha256": "{old}"', f'"sha256": "{new}"')
+        if not fixed:
+            return "", "no pin in machines/twins is out of step with its file in the merged tree"
+        with tempfile.TemporaryDirectory(prefix="glaeda-union-pin-") as tmp:
+            index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            got = self.union_git(gitdir, "read-tree", tree, extra=index)
+            if got.returncode != 0:
+                return "", f"git read-tree {tree[:12]} failed: {land_trim(got.stderr or '', 160)}"
+            for n, (path, text) in enumerate(sorted(fixed.items())):
+                blob_file = os.path.join(tmp, f"blob-{n}")
+                with open(blob_file, "w", encoding="utf-8") as f:
+                    f.write(text)
+                blob = self.union_git(gitdir, "hash-object", "-w", blob_file)
+                oid = (blob.stdout or "").strip()
+                if blob.returncode != 0 or not SHA40.fullmatch(oid):
+                    return "", f"git hash-object of {path} failed: {land_trim(blob.stderr or '', 160)}"
+                got = self.union_git(gitdir, "update-index", "--cacheinfo", f"100644,{oid},{path}", extra=index)
+                if got.returncode != 0:
+                    return "", f"git update-index of {path} failed: {land_trim(got.stderr or '', 160)}"
+            wrote = self.union_git(gitdir, "write-tree", extra=index)
+            out = (wrote.stdout or "").strip()
+            if wrote.returncode != 0 or not SHA40.fullmatch(out):
+                return "", f"git write-tree failed: {land_trim(wrote.stderr or '', 160)}"
+        return out, ""
 
     def union_one_key(self, gitdir: str, tree: str, paths: list[str], head: str, base: str) -> tuple[str, str]:
         """(TREE with each of PATHS naming each frontmatter key once (land_one_line_per_key), "") or ("", why not)
@@ -28895,7 +29605,7 @@ class LandQueue:
         behind = doc.get("b") if isinstance(doc, dict) else None
         if not isinstance(behind, int) or isinstance(behind, bool):
             return False
-        said = land_trim(sent.get("answered"), 160)
+        said = land_trim(sent.get("answered"), 160) or "no answer: the send timed out, its result unknown"
         # The compare above is of the head this queue last read, not of the branch. hq#26227, lw#11062 (13:16Z) and
         # hq#26324 (15:06Z), 2026-11-25: GitHub made the update's merge commit within seconds each time, while the
         # cache and land_judge read the old head past LAND_HEAD_TIMEOUT, so this stopped saying "the update changed
@@ -28990,7 +29700,10 @@ class LandQueue:
                           f"then glaeda-gh land {name}")
                 return True
             reason = (f"GitHub answered the update-branch sent at {head[:12]} {waited:.0f} s ago ({said}), and the head "
-                      f"is still {head[:12]}, {behind} commit(s) behind {base}: the update changed nothing")
+                      f"is still {head[:12]}, {behind} commit(s) behind {base}: the update changed nothing"
+                      if sent.get("answered") else
+                      f"the update-branch sent at {head[:12]} {waited:.0f} s ago got no answer ({said}), and GitHub's "
+                      f"compare reads the head still {head[:12]}, {behind} commit(s) behind {base}: it made no new head")
             nxt = f"gh pr update-branch {number} -R {repo} --match-head-commit {head}, then glaeda-gh land {name}"
             if not self.update_local_due(e, head):
                 self.stop(e, "update_branch_no_new_head", reason, nxt)
@@ -29254,7 +29967,8 @@ class LandQueue:
             # Once per head (LAND_UPDATE_ONCE's comment): never a second update at this head. Wait for the new head
             # it makes; with none by the bound, stop and say so.
             waited = self.now - float(sent.get("at") or 0)
-            if sent.get("answered") and self.update_noop(e, head, sent, waited):
+            # Answered or not (a 124 is unknown, not failed: LAND_UPDATE_ONCE's comments), its result is read
+            if (sent.get("answered") or not sent.get("union")) and self.update_noop(e, head, sent, waited):
                 return
             if sent.get("union") and waited >= LAND_HEAD_TIMEOUT:
                 self.union_push_again(e, head, sent, waited)
@@ -29267,10 +29981,16 @@ class LandQueue:
                         self.stop(e, "update_branch_no_new_head", reason, f"glaeda-gh status pr {repo}#{number}")
                         return
                 else:
+                    unknown = not sent.get("answered") and not sent.get("union")
                     self.history(e, "update_once", head=head[:12],
-                                 why="already sent at this head: waiting for the new one")
+                                 why="sent at this head with no answer and its result unread: read again"
+                                 if unknown else "already sent at this head: waiting for the new one")
                     self.nudge(e["key"])
-                    self.wait(e, {"kind": "head_change", "before": head, "since": self.now}, LAND_UPDATE_ONCE - waited)
+                    # An unanswered send whose result could not be read is read again soon, not waited out for the
+                    # hour (LAND_UPDATE_ONCE's comments)
+                    self.wait(e, {"kind": "head_change", "before": head, "since": self.now},
+                              min(LAND_HEAD_TIMEOUT, LAND_UPDATE_ONCE - waited) if unknown
+                              else LAND_UPDATE_ONCE - waited)
                     return
             self.base_merge_first(e, head, LAND_UPDATE_LOCAL, reason, f"glaeda-gh status pr {repo}#{number}")
             return
@@ -29294,17 +30014,21 @@ class LandQueue:
                 self.history(e, "update_past_stuck", head=head[:12],
                              why=f"checks still running {LAND_WAIT_DEFAULT:.0f} s after the update was deferred")
         e.pop("updateDeferred", None)
-        if head and head == e.get("updatedHead"):
+        again = land_update_again_kind(e, head, data)
+        # LAND_MERGE_HEAD_REPEATS: at a merge another writer made, only a code a base merge cannot change is spent
+        if again == "own" or (again == "merge" and code in LAND_MERGE_HEAD_REPEATS):
             # STOCK: a base_update whose force and stock need name no check (land_base_update_unnamed)
             checked = [n for n in needs or [] if not str(n).startswith(LAND_BASE_UPDATE_STOCK_NEED)] if stock else needs
             if land_update_once() and not checked and not (force and not stock) and not named:
                 # LAND_UPDATE_ONCE's comment: this land's one base merge is spent and no check is named as needing a
-                # newer one
+                # newer one (at a merge another writer made too: land_update_again_kind)
                 with self.lock:
                     self.count("update_again_unnamed")
                     self.stop(e, "update_again_unnamed",
-                              f"land_judge named a second base merge at {head[:12]}, the head this land's own update "
-                              f"made, for its refusal code {code or '?'}"
+                              f"land_judge named a second base merge at {head[:12]}, "
+                              + ("the head this land's own update made" if again == "own" else
+                                 "a head that is itself a merge (two parents)")
+                              + f", for its refusal code {code or '?'}"
                               + (" (a forced base_update: its need is the stock 'land-judge base update', and its reason "
                                  "names no changed file the PR also changes)" if force or stock else "")
                               + ", and named no check that needs a newer base; one base merge per land ("
@@ -29313,8 +30037,8 @@ class LandQueue:
                               f"{key_name(e['key'])} --sha {head} once it has; a base fix it needs: gh pr "
                               f"update-branch {number} -R {repo}, then land the new head)")
                 return
-            with self.lock:
-                self.history(e, "update_again", head=head[:12], why="the base moved during this update's CI")
+        with self.lock:
+            self.note_update(e, head, again, data, needs, code=code, force=bool(force and not stock), named=named)
         self.push_step(e, "update_branch", head,
                        land_update_branch_args(repo, number, head, list(needs or []), self.broker_client(), force))
 
@@ -29376,6 +30100,17 @@ class LandQueue:
             return self.owner_refused(e, kind, head, out)
         if kind == "dispatch" and LAND_DISPATCH_UNLISTED.search(out) and self.broker_client():
             return self.owner_refused(e, kind, head, out, LAND_DISPATCH_UNLISTED)
+        running = land_override_running_refused(out, head) if kind == "merge" else None
+        tried = e.get("overridePinMerge") or {}
+        if running and tried.get("head") == head and land_override_pinned(e, head):
+            # LAND_OVERRIDE_PIN_RUNNING's comment: kept, waiting on the checks the broker named, never a stop
+            e["overridePinMerge"] = {**tried, "running": running, "runningAt": self.now}
+            self.history(e, "step_refused", kind=kind, head=head[:12], why="override_checks_running", n=0,
+                         running=land_trim(", ".join(running), 200))
+            self.wait(e, {"kind": "pr", "sha": head, "until": "done",
+                          "why": "the pinned override merge waits on checks still running it does not name"},
+                      LAND_WAIT_DEFAULT)
+            return None
         if LAND_STEP_QUOTA.search(out):
             self.park_quota(e, out)  # the login's state, not the PR's: parked, never counted toward a stop
             e["stepQuotaParked"] = True  # so the judgment after the reset does not count toward a stop either
@@ -29469,7 +30204,8 @@ class LandQueue:
             if self.wait_refused(e, head, cls, land_tail(out, 300), land_tail(out, 200)):
                 return None
             self.history(e, "refusal_named", step="wait_pr")
-            self.wait(e, {"kind": "pr", "sha": head, "until": "done", "why": f"{kind} refused: its next is a wait"},
+            self.wait(e, {"kind": "pr", "sha": head, "until": named.get("until") or "done",
+                          "why": f"{kind} refused: its next is a wait"},
                       land_seconds(named.get("timeout_s"), LAND_WAIT_DEFAULT))
             return None
         last = e.get("stepFail") or {}
@@ -29974,9 +30710,10 @@ class LandQueue:
             except Exception as error:  # noqa: BLE001  a cache write never stops the notice
                 log({"event": "land-merge-settle-failed", "key": e["key"], "error": describe(error)})
         to = land_notify_target(e, e.get("requester") or "")
-        waiter = land_row_waiter_for(e["key"], to) if wake and own and to else None
+        waiter = land_row_waiter_for(e["key"], to) if wake and to else None
         if waiter is not None:
-            # LAND_MERGED_WAITER_QUIET's comment: the requester's own `wait pr` on this row wakes it with this merge
+            # LAND_MERGED_WAITER_QUIET's comment: the requester's own `wait pr` on this row wakes it with this merge,
+            # whichever queue or hand made it (LAND_MERGED_WAITER_QUIET_ANY_MERGE)
             log({"event": "land-merged-waiter-quiet", "key": e["key"], "to": to, "waiterPid": waiter.get("pid")})
             wake = False
         if wake and not own and e.get("forwardedTo"):
@@ -30160,6 +30897,8 @@ class LandQueue:
             if over is None and self.now - float(e.get("stopReadAt") or 0) > LAND_STOP_STATE_FRESH:
                 self.hold_notice(e, {"msg": msg, "kind": "stop", "cls": cls})
                 return
+            if over is None:  # its state unread since the last pass: a far requester gets an fyi
+                cls = land_far_unread_cls(e, cls)
             e["stopReadAt"] = self.now
             self.save(e)
         self.notify(e, e.get("requester") or "", msg, wake=wake, cls=cls)
@@ -30204,15 +30943,19 @@ class LandQueue:
         acpmux = self.path("acpmux", Path(shutil.which("acpmux", path=self.env()["PATH"]) or "acpmux"))
         # A notice from a named sender, never a bare send: acpmux records a bare send as the person's own words, and
         # leo-asks filed ~30 of these as Leo's asks (2026-11-19 12:28-12:31Z, Leo: "This needs to shut up").
-        title = land_trim(message, 200)
+        far = land_notify_far(to)
+        stamp = land_notice_stamp(self.now) if far else ""
+        title = land_trim(message, 200 - len(stamp)) + stamp
         # CLS (an inbox fyi: forward_give_up) is held in the receiver's inbox and wakes nobody
         severity = "info" if cls or message.startswith(f"glaeda land: {self.url(e)} merged") else "warn"
         argv = [os.fspath(acpmux), "send", "--no-wait", to, "--notice", "--severity", severity, "--sender", LAND_TAG,
                 "--class", cls or LAND_NOTICE_CLASS, *(["--within", within] if within else []), "--title", title,
                 message]
-        if cls == LAND_FORWARD_FYI_CLASS:
-            # LAND_NOTICE_SUPERSEDE's comment: an fyi waits unread in the inbox, so the newest one replaces it
-            at = argv.index("--title")
+        if cls == LAND_FORWARD_FYI_CLASS or far:
+            # LAND_NOTICE_SUPERSEDE's comment: an fyi waits unread in the inbox, so the newest one replaces it;
+            # LAND_FAR_NOTICE_SUPERSEDE's: a far word waits in this host's outbox, so the newest one replaces it (a
+            # far word that is no fyi keeps its leading options and takes these just before its body)
+            at = argv.index("--title") if cls == LAND_FORWARD_FYI_CLASS else len(argv) - 1
             argv[at:at] = ["--supersede", f"{LAND_NOTICE_SUPERSEDE}:{e['key']}",
                            *(["--pr", str(e["number"])] if e.get("number") else [])]
 
@@ -30248,7 +30991,8 @@ class LandQueue:
                         log({"event": "land-notify-retried", "key": e["key"], "to": to, "tries": tried, "why": whys[0]})
                     # every delivered notice, so a flood is counted from this log, not only from its receiver's
                     log({"event": "land-notified", "key": e["key"], "to": to, "class": cls or LAND_NOTICE_CLASS,
-                         "severity": severity, "message": land_trim(message, 160)})
+                         "severity": severity, "message": land_trim(message, 160),
+                         **land_notify_handed(got.stdout, far)})
                     return
                 whys.append(land_trim(got.stderr or got.stdout or f"exit {got.returncode}", 200))
                 if "--supersede" in argv and LAND_NOTIFY_NO_SUPERSEDE.search(whys[-1]):
@@ -30539,10 +31283,55 @@ def land_override_takes(e: dict, act: dict, head: str) -> bool:
 # 04:30Z; cmux#53958 recorded its override at 03:30:35Z and was judged checks_running 24 s later; a direct pinned
 # merge with the same override went in at once both times. Now such a row at its pin is judged at once even while
 # checks run, and a wait on its checks (wait_pr, wait_run) or a rerun of its red ones is the pinned merge carrying the
-# override, once per head. A merge refused there stops the row by name (pinned_override_refused), never another wait.
+# override, once per head. A merge refused there stops the row by name (pinned_override_refused), never another wait, save one refused
+# for checks still running that the override does not name (LAND_OVERRIDE_PIN_RUNNING below): that row waits on them.
 # A hold, BLOCK, conflict or other LAND_STOP_CLASSES stop still stops; an unpinned override still waits on a running
 # check (land_override_carries), and a head off the pin is judged as before.
 LAND_OVERRIDE_PIN_KINDS = LAND_WAIT_KINDS | {"rerun_failed"}
+
+
+# The broker (cmuxterm-hq tools/lane-gh-broker, override_running_refusal) refuses an override merge while a check
+# it does not name is still queued or running: an override excuses the checks it names, never one whose result is not
+# known yet (cmux#56361 merged that way and broke feat-cmux-next). That refusal is a wait, not an answer, but the
+# pinned merge above ran once per head, so the next judgment (still wait_pr) stopped the row pinned_override_refused
+# and the lane had to queue it again. manaflow-ai/cmux#67031, 2026-11-29: queued 07:22:30Z, merge refused 07:25:10Z
+# ("with an override: checks still running at d7bce731...: changes, egress gate ..."), stopped 07:26:54Z, merged by
+# hand 07:32Z. Broker ledger, 24 h to 07:46Z: 253 such refusals on 134 PRs, 48 heads asked again at the same sha (107
+# extra land calls), first refusal to merge p50 25 min, p90 269 min. Now that refusal keeps the row: it waits on the
+# named checks (the usual wait_pr step, bounded by LAND_WAIT_STUCK and the request's deadline) and the pinned merge is
+# sent again once none of them is unfinished in the cache, at most LAND_OVERRIDE_PIN_TRIES times per head. What the
+# override excuses is unchanged: the broker judges every resend the same way, and any other refusal still stops.
+LAND_OVERRIDE_PIN_TRIES = 4
+LAND_OVERRIDE_RUNNING_REFUSED = re.compile(
+    r"with an override: checks still running at ([0-9a-f]{40}): (.+?)\. An override goes past", re.DOTALL)
+
+
+def land_override_running_refused(out: str, head: str) -> list[str] | None:
+    """The check names the broker's override refusal in OUT says are still running at HEAD, or None (the comment
+    above). "N more" past the broker's first twelve is not a name, and is dropped: the cache's read decides then."""
+    for m in LAND_OVERRIDE_RUNNING_REFUSED.finditer(out or ""):
+        if m.group(1).lower() == str(head or "").lower():
+            names = re.sub(r" and \d+ more$", "", " ".join(m.group(2).split()))
+            got = [n.strip() for n in names.split(", ") if n.strip()]
+            return got or None
+    return None
+
+
+def land_override_pin_resend(tried: dict) -> bool:
+    """Whether TRIED (an entry's overridePinMerge at its head) may send the pinned merge again: its last refusal was
+    the broker's checks-running one and it has tries left (LAND_OVERRIDE_PIN_RUNNING's comment)."""
+    return bool(tried.get("running")) and int(tried.get("tries") or 1) < LAND_OVERRIDE_PIN_TRIES
+
+
+def land_override_pin_running_left(e: dict, head: str, data: dict) -> list[str] | None:
+    """The checks the broker named running for E's pinned override merge at HEAD that DATA (the cache) still shows
+    unfinished, when the row may resend that merge; None when it is not waiting on them (a resend or a stop decides)."""
+    tried = e.get("overridePinMerge") or {}
+    if tried.get("head") != head or not land_override_pin_resend(tried) or not land_override_pinned(e, head):
+        return None
+    unfinished = set(land_unfinished_names(data, head))
+    left = [n for n in tried["running"] if n in unfinished]
+    return left or None
 
 
 # land_judge's merge train (leo-workspace tools/land_judge/merge_train.py) replaces the update_branch step of a
@@ -31257,7 +32046,25 @@ def land_status_doc(target: str | None) -> dict:
             "refused": refused if isinstance(refused, dict)
             else None, "queueParked": land_queue_parked(time.time()), "stale": stale if land_stale_fresh(stale, time.time()) else None,
             "stoppedByCause": land_stopped_by_cause(entries),
+            "forwardUnjudged": land_forward_unjudged(entries, time.time()),
             "greenWait": land_green_waits(entries, read_cache, time.time())}
+
+
+def land_forward_unjudged(entries: list[dict], now: float) -> list[dict]:
+    """Forwarded rows whose far queue's last answer says it has not judged them, LAND_FORWARD_UNJUDGED or more after
+    their hand-off at that head (LAND_FORWARD_UNJUDGED's comment): {key, to, state, waited}, oldest first."""
+    out = []
+    for e in entries:
+        held = e.get("forwardHeld") if isinstance(e.get("forwardHeld"), dict) else {}
+        if e.get("state") != LAND_FORWARDED or held.get("judged") is not False:
+            continue
+        at = (e.get("handedOff") or {}).get("at") if isinstance(e.get("handedOff"), dict) else None
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else e.get("forwardFirst")
+        if not isinstance(at, (int, float)) or isinstance(at, bool) or now - at < LAND_FORWARD_UNJUDGED:
+            continue
+        out.append({"key": str(e.get("key") or ""), "to": str(e.get("forwardedTo") or ""),
+                    "state": str(held.get("state") or ""), "waited": round(now - at)})
+    return sorted(out, key=lambda r: -r["waited"])
 
 
 def land_stale_fresh(stale: Any, now: float) -> bool:
@@ -31482,6 +32289,7 @@ def cmd_land_status(target: str | None, as_json: bool) -> int:
     entries, counts, refused = doc["entries"], doc.get("steps") or {}, doc.get("refused")
     pending = [r for r in doc.get("pending") or [] if isinstance(r, dict) and r.get("key")]
     doc["stoppedByCause"] = land_stopped_by_cause(entries)
+    doc["forwardUnjudged"] = land_forward_unjudged(entries, time.time())
     if as_json:
         print(json.dumps(doc, sort_keys=True))
         return EXIT_OK if entries or pending or not target else EXIT_FAIL
@@ -31553,6 +32361,13 @@ def cmd_land_status(target: str | None, as_json: bool) -> int:
               f"{split['redundant']} on a change the verdict does not depend on"
               + (f" ({why}): that share alone is skippable" if why else ": none skippable"))
     print(f"stopped by cause: {fmt(doc['stoppedByCause'])}")
+    unjudged = doc["forwardUnjudged"]
+    if unjudged:
+        # LAND_FORWARD_UNJUDGED: red, the far queue holds these without judging them
+        print(f"RED forwarded, not judged there {LAND_FORWARD_UNJUDGED / 60:.0f}+ min: "
+              + ", ".join(f"{r['key'].removeprefix('pr:')} at {r['to'] or '?'} ({r['state'] or '?'}, "
+                          f"{r['waited'] // 60} min)" for r in unjudged[:10])
+              + (f" and {len(unjudged) - 10} more" if len(unjudged) > 10 else ""))
     if target and not entries and not pending:
         return EXIT_FAIL
     return EXIT_OK
@@ -31577,6 +32392,73 @@ def land_print_answer(out: dict, as_json: bool, key: str, where: str) -> None:
           + f"  (on {where})")
     if not out.get("requester"):
         say_waiting(land_no_requester_note())
+    elif out.get("ok") and out.get("state") not in LAND_DONE:
+        print(LAND_HANDED_OFF, flush=True)
+
+
+# How long `land` reads its row back before it says the PR is queued (land_row_check). The executor's serve answers a
+# --wait 0 forward at once, before its daemon has applied the request, so its answer alone ("requested", no entry) is
+# not a row; a few status reads over this window are (EXIT_LAND_UNQUEUED's comment).
+LAND_ROW_VERIFY_S = 30.0
+LAND_ROW_VERIFY_STEPS = (1.0, 2.0, 4.0, 8.0, 15.0)
+
+
+def land_row_open(doc: Any, key: str, rid: str) -> dict | None:
+    """The open queue row for KEY in a land status DOC (this request's, else any open one: a request for a PR that
+    already has a row updates that row), or None. A merged, stopped or cancelled row is not this request's queue."""
+    rows = [e for e in (doc or {}).get("entries") or [] if isinstance(e, dict) and e.get("key") == key]
+    mine = [e for e in rows if rid and e.get("requestId") == rid]
+    for e in mine + rows:
+        if e.get("state") not in LAND_DONE and e.get("state") != LAND_FORWARDED:
+            return e
+    return None
+
+
+def land_row_check(key: str, rid: str, executor: list[str] | None, budget: float | None = None,
+                   pause: Callable[[float], None] | None = None) -> tuple[dict | None, str]:
+    """Read KEY's queue row back after a land request RID: from EXECUTOR's queue when this host forwards (one
+    `status` op per try, no GitHub call), else this host's entries/. Tries at once, then after each
+    LAND_ROW_VERIFY_STEPS step until BUDGET (LAND_ROW_VERIFY_S) is spent. Answers (row, "") or (None, why not)."""
+    budget = LAND_ROW_VERIFY_S if budget is None else budget
+    pause = pause or time.sleep
+    target = key_name(key)
+    why = "no row yet"
+    waited = 0.0
+    steps = iter(LAND_ROW_VERIFY_STEPS)
+    while True:
+        try:
+            doc = (land_forward(executor, {"op": "status", "target": target}) if executor is not None
+                   else {"entries": [read_json(LandQueue.entries_dir() / file_name(key))]})
+        except WatchError as error:
+            doc, why = None, f"the queue did not answer a status read: {land_reason(str(error), 160)}"
+        row = land_row_open(doc, key, rid) if isinstance(doc, dict) else None
+        if row is not None:
+            return row, ""
+        if isinstance(doc, dict):
+            pending = [r for r in (doc.get("pending") or []) if isinstance(r, dict) and r.get("key") == key]
+            why = (f"its request waits in the queue's requests/ ({len(pending)}), not applied as a row yet"
+                   if pending else "the queue shows no row and no pending request for it")
+        step = next(steps, None)
+        if step is None or waited + step > budget:
+            return None, why
+        pause(step)
+        waited += step
+
+
+def land_unqueued_line(key: str, where: str, why: str) -> str:
+    """The line `land` prints instead of a queued line when land_row_check found no row: plain, with its check."""
+    return (f"glaeda land: NOT queued yet: {key_name(key)} has no row on {where} ({why}). Do not report it as land "
+            f"queued.\nnext: glaeda-gh land status {key_name(key)} (exit 0 once it has a row), else glaeda-gh land "
+            f"{key_name(key)} again")
+
+
+def land_print_unqueued(out: dict, as_json: bool, key: str, where: str, why: str) -> int:
+    """A taken request with no row read back (land_row_check): JSON says rowVerified false; text says NOT queued."""
+    if as_json:
+        print(json.dumps({**out, "rowVerified": False, "rowMissing": why}, sort_keys=True))
+    else:
+        print(land_unqueued_line(key, where, why))
+    return EXIT_LAND_UNQUEUED
 
 
 def land_progress(entry: Any) -> Any:
@@ -31646,18 +32528,26 @@ def cmd_land_forwarded(executor: list[str], target: str, after: list[str], reque
                 else:
                     say_waiting(f"glaeda land: refused on {name}: {out.get('reason')}\nnext: {out.get('next')}")
             else:
+                if out.get("ok") and not isinstance(out.get("entry"), dict) and out.get("state") not in LAND_DONE:
+                    # the executor took it; only a row read back from its queue makes it "queued"
+                    row, missing = land_row_check(key, str(out.get("request") or rid), executor)
+                    if row is None:
+                        return land_print_unqueued(out, as_json, key, name, missing)
+                    out = {**out, "entry": row, "state": row.get("state"), "rowVerified": True}
                 land_print_answer(out, as_json, key, name)
             return land_forward_exit(out, wait)
     out = {"ok": True, "key": key, "state": "requested", "requester": requester, "request": rid, "entry": None,
-           "forwardTo": name, "pending": why}
+           "forwardTo": name, "pending": why, "rowVerified": False}
     if as_json:
         print(json.dumps(out, sort_keys=True))
     else:
+        # staged here, not a row on the executor: never a line that reads as queued (EXIT_LAND_UNQUEUED)
         print(f"{key_name(key)} requested; this host forwards it to {name} ({why})")
+        print(land_unqueued_line(key, name, f"staged on this host, not sent yet: {land_reason(why, 160)}"))
         if not daemon_running():
             say_waiting(f"glaeda-gh: {down_message()} The request stays queued for it.")
             say_waiting("next: glaeda-gh restart")
-    return EXIT_OK
+    return EXIT_LAND_UNQUEUED
 
 
 def land_queued_by() -> str:
@@ -32136,6 +33026,128 @@ def land_carry(repo: str, number: int, sha: str) -> tuple[str, str]:
     return f"{upstream}#{twin}", head
 
 
+# Merge now (Leo, 2026-11-30 ~18:25Z: "WHY DO WE HAVE THIS LAND QUEUE" / "IF YOU CAN MERGE WHY NOT JUST F***ING MERGE").
+# A `land --sha SHA` whose PR can merge now merges in the calling process, in the same call, and says its merge commit:
+# open, not a draft, GitHub's mergeable MERGEABLE, its head SHA, and its required checks finished and green (a base that
+# requires none: every check finished and none red, at least one reported). The merge is the pinned squash the queue
+# sends, through the same gh-quota shim, so land_judge judges it exactly as it judges the queue's. Anything else (checks
+# still running, a conflict, a head behind, a land_judge refusal, an unread PR) is queued as before, and the queue
+# merges it once its last check is green. The fleet land queue, 7 days to 2026-11-30 18:30Z: 4,309 of 19,945
+# requests were green and judged "ok" at their first judgment, and still waited p50 206 s, p95 3,834 s for the queue's
+# merge (queued -> merged), 651 of them behind the next-autoland train's 40-min join.
+# GLAEDA_LAND_MERGE_NOW=0 queues every land as before.
+LAND_MERGE_NOW_ENV = "GLAEDA_LAND_MERGE_NOW"
+LAND_MERGE_NOW_READ_S = 60.0  # one `pr view` and one `pr checks` read
+LAND_MERGE_NOW_MERGE_S = 900.0  # the shim's land_judge judges the merge before it sends it
+LAND_MERGE_NOW_STATES = frozenset({"CLEAN", "UNSTABLE", "HAS_HOOKS"})  # GitHub merges these (BLOCKED, BEHIND, DIRTY: not)
+LAND_MERGE_NOW_PASS = frozenset({"pass", "skipping"})  # `gh pr checks --json bucket`
+LAND_MERGE_NOW_RETRY = re.compile(r"Base branch was modified", re.I)  # GitHub's race with another merge: once more
+
+
+def land_merge_now_on() -> bool:
+    return str(os.environ.get(LAND_MERGE_NOW_ENV, "1")).strip().lower() not in ("0", "off", "false", "no")
+
+
+def land_merge_now_gh() -> str | None:
+    """The gh-quota shim the merge goes through (land.json "gh", else LAND_GH), or None: no merge past land_judge."""
+    said = land_config().get("gh")
+    p = Path(os.path.expanduser(str(said))) if isinstance(said, str) and said else LAND_GH
+    return os.fspath(p) if p.is_file() and os.access(p, os.X_OK) else None
+
+
+def land_merge_now_green(checks: list, required: list | None) -> tuple[bool, str]:
+    """(green, why not) from `gh pr checks --json name,bucket` of every check (CHECKS) and of the required ones
+    (REQUIRED; None: the base requires none). Green: every required check passed; with none required, at least one
+    check reported and every one finished and none red."""
+    def named(rows: list) -> list[str]:
+        return [f"{r.get('name') or '?'} ({r.get('bucket') or '?'})" for r in rows]
+    if required:
+        bad = [r for r in required if str(r.get("bucket") or "") not in LAND_MERGE_NOW_PASS]
+        return (not bad, "" if not bad else f"required checks not green yet: {', '.join(named(bad)[:5])}")
+    if not checks:
+        return False, "no check has reported on this head yet"
+    bad = [r for r in checks if str(r.get("bucket") or "") not in LAND_MERGE_NOW_PASS]
+    return (not bad, "" if not bad else f"checks not green yet (this base requires none): {', '.join(named(bad)[:5])}")
+
+
+def land_merge_now_checks(gh: str, repo: str, number: str, required: bool) -> list | None:
+    """`gh pr checks N --json name,bucket` (--required: only those the base requires), or None when unread. Its exit
+    code says pending (8) or red (1) too: the rows decide, not the code. A base that requires none answers no rows."""
+    argv = [gh, "pr", "checks", number, "-R", repo, "--json", "name,bucket"] + (["--required"] if required else [])
+    try:
+        got = run_bounded(argv, LAND_MERGE_NOW_READ_S)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    try:
+        rows = json.loads(got.stdout or "")
+    except ValueError:
+        said = f"{got.stderr or ''}"
+        return [] if required and re.search(r"no required checks", said, re.I) else None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
+
+
+def land_merge_now(repo: str, number: str, sha: str, override: dict | None = None) -> dict:
+    """Merge REPO#NUMBER pinned to SHA now when it can merge now (the comment above LAND_MERGE_NOW_ENV), in this
+    process. {"merged": MERGE_SHA} on a merge read back; else {"why": WHY NOT} (it is queued then) and, for a merge
+    land_judge or GitHub refused, "refused": its first line. Never raises."""
+    if not land_merge_now_on():
+        return {"why": f"{LAND_MERGE_NOW_ENV}=0"}
+    if not SHA40.fullmatch(sha or ""):
+        return {"why": "no full --sha to pin the merge to"}
+    gh = land_merge_now_gh()
+    if gh is None:
+        return {"why": f"no gh-quota shim at {LAND_GH}: a merge is never sent past land_judge"}
+    fields = "state,isDraft,mergeable,mergeStateStatus,headRefOid"
+    try:
+        got = run_bounded([gh, "pr", "view", number, "-R", repo, "--json", fields], LAND_MERGE_NOW_READ_S)
+        doc = json.loads(got.stdout or "") if got.returncode == 0 else None
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        doc = None
+    if not isinstance(doc, dict):
+        return {"why": "the PR could not be read now"}
+    head = str(doc.get("headRefOid") or "").lower()
+    if str(doc.get("state") or "") != "OPEN":
+        return {"why": f"it is {str(doc.get('state') or 'unread').lower()}"}
+    if doc.get("isDraft"):
+        return {"why": "it is a draft"}
+    if head != sha.lower():
+        return {"why": f"its head is {head[:12] or 'unread'}, not the pin {sha[:12]}"}
+    if doc.get("mergeable") != "MERGEABLE" or doc.get("mergeStateStatus") not in LAND_MERGE_NOW_STATES:
+        return {"why": f"GitHub says mergeable {doc.get('mergeable')}, {doc.get('mergeStateStatus')}"}
+    required = land_merge_now_checks(gh, repo, number, True)
+    every = land_merge_now_checks(gh, repo, number, False) if not required else []
+    if required is None or every is None:
+        return {"why": "its checks could not be read now"}
+    green, why = land_merge_now_green(every, required)
+    if not green:
+        return {"why": why}
+    env = {**os.environ, **land_override_env({"override": override})}
+    argv = [gh, "pr", "merge", number, "-R", repo, "--squash", "--match-head-commit", sha]
+    merged = None
+    for attempt in range(2):
+        try:
+            merged = run_bounded(argv, LAND_MERGE_NOW_MERGE_S, env=env)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            return {"why": f"the merge did not answer ({describe(error) if isinstance(error, OSError) else 'timed out'})",
+                    "refused": "timed out"}
+        said = f"{merged.stderr or ''} {merged.stdout or ''}"
+        if merged.returncode == 0 or attempt or not LAND_MERGE_NOW_RETRY.search(said):
+            break
+    try:
+        view = run_bounded([gh, "pr", "view", number, "-R", repo, "--json", "state,mergeCommit"],
+                           LAND_MERGE_NOW_READ_S)
+        after = json.loads(view.stdout or "") if view.returncode == 0 else {}
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        after = {}
+    after = after if isinstance(after, dict) else {}
+    merge_sha = str((after.get("mergeCommit") or {}).get("oid") or "")
+    if after.get("state") == "MERGED" and merge_sha:
+        return {"merged": merge_sha}
+    first = next((line.strip() for line in f"{merged.stderr or ''}\n{merged.stdout or ''}".splitlines()
+                  if line.strip()), f"exit {merged.returncode}")
+    return {"why": "the merge was not made now", "refused": land_redact(first)[:400]}
+
+
 def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_json: bool,
              pin: str | None = None, override: dict | None = None, ceiling: float | None = None,
              nominated: dict | None = None) -> int:
@@ -32187,6 +33199,17 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
     if behind is not None:
         # Same place, same reason as the draft answer: a pin the head has already passed can only stop later.
         return land_request_refused(key, "land_pin_behind", *behind, as_json=as_json)
+    now = land_merge_now(repo, str(number), sha, override) if sha else {"why": "no --sha"}
+    if now.get("merged"):
+        # merged here, in this call: no queue row, no executor, no wait (LAND_MERGE_NOW_ENV's comment)
+        if as_json:
+            print(json.dumps({"ok": True, "key": key, "state": "merged", "mergeSha": now["merged"], "head": sha,
+                              "via": "merge-now"}, sort_keys=True))
+        else:
+            print(f"{key_name(key)} merged now at {sha[:12]}: merge commit {now['merged']}", flush=True)
+        return EXIT_OK
+    if now.get("refused") and not as_json:
+        say_waiting(f"glaeda-gh land: not merged now ({now['refused']}); queued, the queue merges it when it can")
     requester, source = land_requester_from(notify)
     executor = land_executor()
     if executor is not None:
@@ -32244,9 +33267,14 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
             break
         time.sleep(0.5 if not picked else 1.0)
     picked = isinstance(entry, dict) and entry.get("requestId") == rid
+    missing = ""
+    if running and not picked:
+        row, missing = land_row_check(key, rid, None)
+        if row is not None:
+            entry, picked, missing = row, True, ""
     state = entry.get("state") if picked else "requested"
     out = {"ok": running, "key": key, "state": state, "requester": requester, "request": rid,
-           "entry": entry if picked else None, "lane": lane}
+           "entry": entry if picked else None, "lane": lane, "rowVerified": bool(picked)}
     if wait > 0 and running and state not in ("merged", "stopped", "cancelled"):
         out.update(leash.fields())
     if no_lane:
@@ -32259,6 +33287,8 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
         out["pinReplaced"] = replaced
     if not running:
         out.update(code="daemon_down", reason=down_message(), next="glaeda-gh restart")
+    if running and not picked:
+        return land_print_unqueued(out, as_json, key, "this host", missing)
     if as_json:
         print(json.dumps(out, sort_keys=True))
     else:
@@ -32270,6 +33300,8 @@ def cmd_land(target: str, after: list[str], notify: str | None, wait: float, as_
             say_waiting("next: glaeda-gh restart")
         elif not requester:
             say_waiting(land_no_requester_note())
+        elif state not in LAND_DONE:
+            print(LAND_HANDED_OFF, flush=True)
     if not running:
         return EXIT_DOWN
     if state == "merged":
@@ -32372,7 +33404,7 @@ def land_far_hold(answer: dict, row: dict | None, st: str, now: float) -> dict:
     j = (row or {}).get("judged") if isinstance((row or {}).get("judged"), dict) else {}
     return {"at": float(answer.get("at") or now), "state": st, "code": str(j.get("code") or ""),
             "step": str(j.get("step") or ""), "mergeable": bool(j.get("ok")) and j.get("step") == "merge",
-            "train": str(j.get("train") or ""), "judged": bool(j)}
+            "train": str(j.get("train") or ""), "judged": bool(j), "judgedAt": float(j.get("at") or 0)}
 
 
 def land_far_hold_words(held: dict, host: str) -> str:
@@ -32397,6 +33429,7 @@ def land_outcome_row(e: Any) -> dict | None:
     return {"state": e["state"], "updated": float(e.get("updated") or 0), "created": float(e.get("created") or 0),
             "mergeSha": str(e.get("mergeSha") or ""), "requestId": str(e.get("requestId") or ""),
             "forwardedTo": str(e.get("forwardedTo") or ""), "judged": land_outcome_judged(e),
+            "updates": [u for u in e.get("ownUpdates") or [] if isinstance(u, dict)][-LAND_OWN_UPDATES_SHOWN:],
             "stop": {"code": str(stop.get("code") or ""), "reason": land_trim(str(stop.get("reason") or ""), 300),
                      "next": land_trim(str(stop.get("next") or ""), 200)} if stop else None}
 
@@ -33058,6 +34091,8 @@ class ScriptWake:
         self.event = threading.Event()
         self.woken: tuple | None = None  # the stat it last woke serve for
         self.woken_at: float | None = None  # time.monotonic() of that wake: the re-exec logs how long it waited
+        self.compiling: Any = None  # the precompile child for the bytes it last woke serve for (precompile_argv)
+        self.compile_started: float | None = None
 
     def check(self) -> bool:
         """One stat; True when it woke serve."""
@@ -33071,7 +34106,45 @@ class ScriptWake:
         self.daemon.tick_deadline = time.monotonic()  # the tick running now: its next deadline check stops it
         self.event.set()
         log({"event": "script-wake"})
+        self.precompile()
         return True
+
+    def precompile(self) -> None:
+        """Compile the new bytes into CODE_CACHE in a child (its own core and GIL: this image keeps serving) while
+        the re-exec waits for a read phase; a child still running for older bytes is left to finish."""
+        with contextlib.suppress(OSError, ValueError):
+            self.compiling = subprocess.Popen(precompile_argv(self.path), stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.compile_started = time.monotonic()
+            with DETACHED_LOCK:
+                DETACHED.append(self.compiling)  # reap_children polls it if the re-exec never comes
+
+    def compiling_now(self, bound: float | None = None) -> bool:
+        """Whether the precompile child still runs inside BOUND seconds of its start."""
+        proc, since = self.compiling, self.compile_started
+        bound = PRECOMPILE_WAIT if bound is None else bound  # (defined further down this file)
+        if proc is None or since is None:
+            return False
+        try:
+            return proc.poll() is None and time.monotonic() - since < bound
+        except Exception:  # noqa: BLE001  a poll the OS refused: not waited for
+            return False
+
+    def compiled(self, bound: float | None = None) -> dict:
+        """Wait for the precompile child (until BOUND seconds from its start): the new image then loads its code
+        object instead of compiling 3 MB from source. The fields the re-exec logs."""
+        proc, since = self.compiling, self.compile_started
+        bound = PRECOMPILE_WAIT if bound is None else bound  # (defined further down this file)
+        if proc is None or since is None:
+            return {}
+        left = bound - (time.monotonic() - since)
+        try:
+            code = proc.wait(timeout=max(0.0, left)) if left > 0 else proc.poll()
+        except subprocess.TimeoutExpired:
+            code = None
+        except Exception:  # noqa: BLE001
+            return {}
+        return {"precompileS": round(time.monotonic() - since, 2), "precompiled": code == 0}
 
     def run(self) -> None:
         while True:
@@ -33086,6 +34159,8 @@ class ScriptWake:
         claimed land step runs (Daemon.reexec_now): serve's own decision waits for the tick to return."""
         if self.jump is None or "changedStat" not in self.seen:
             return False
+        if self.compiling_now():
+            return False  # this image keeps reading until the new bytes' code object is cached (compiled)
         if not self.daemon.reexec_now(self.jump):
             return False
         self.jump = None  # once (an execv does not return; a test's does)
@@ -33205,6 +34280,79 @@ def main_tip(runner: Callable = subprocess.run) -> str | None:
     return None
 
 
+MAIN_REFS_BODY = (b"0014command=ls-refs\n" b"0001" b"001fref-prefix refs/heads/main\n" b"0000")  # git protocol v2
+
+
+class MainRefs:
+    """main's tip from github.com's git protocol v2 `ls-refs` (one 65-byte answer), over one kept-alive HTTPS
+    connection (tunnelled through the host's https proxy when it has one), so a read every MAIN_WATCH_EVERY is one
+    request on an open connection, never a new connection or a git process per read.
+
+    Why not ls-remote: on a lane VM git rewrites https://github.com/ to the per-VM git cache (an insteadOf in
+    /run/cmux/git-cache/gitconfig), which wants the lane's credential; main_tip's anonymous ls-remote (credential.helper
+    blanked) got "Authentication failed" there on every read, so the watch backed off to 60 s and never started a run
+    (no fast-patch-start since 2026-11-26), and merges waited for fast-patch's 10 s timer instead: merge-to-live p95
+    18.44 s against the control plane's 6.16 s. Timed on that VM: ls-remote through the cache 3.7 s, ls-refs on the
+    kept connection 0.10 s (0.39 s for the first, its connect and TLS)."""
+
+    def __init__(self, repo: str = MAIN_WATCH_REPO, connect: Callable | None = None):
+        self.path = f"/{repo}.git/git-upload-pack"
+        self.connect = connect or self.dial
+        self.conn: http_client.HTTPSConnection | None = None
+        self.used = 0.0
+        self.opened = 0  # connections opened, for tests and benchmarks
+
+    @staticmethod
+    def dial() -> http_client.HTTPSConnection:
+        proxy = urllib.request.getproxies().get("https") or urllib.request.getproxies().get("all")
+        if proxy and not urllib.request.proxy_bypass("github.com"):
+            parts = urllib.parse.urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+            conn = http_client.HTTPSConnection(parts.hostname or "", parts.port or 80, timeout=MAIN_WATCH_READ_BOUND,
+                                               context=ssl.create_default_context())
+            conn.set_tunnel("github.com", 443)
+            return conn
+        return http_client.HTTPSConnection("github.com", timeout=MAIN_WATCH_READ_BOUND,
+                                           context=ssl.create_default_context())
+
+    def drop(self) -> None:
+        if self.conn is not None:
+            with contextlib.suppress(Exception):
+                self.conn.close()
+        self.conn = None
+
+    def tip(self) -> str | None:
+        """main's commit, or None (unreachable, refused, or no answer); a kept connection closed under it is redialled
+        once."""
+        for attempt in range(2):
+            kept = self.conn is not None and time.monotonic() - self.used < KEEPALIVE_IDLE
+            if not kept:
+                self.drop()
+                self.conn = self.connect()
+                self.opened += 1
+            try:
+                self.conn.request("POST", self.path, body=MAIN_REFS_BODY, headers={
+                    "Content-Type": "application/x-git-upload-pack-request",
+                    "Accept": "application/x-git-upload-pack-result", "Git-Protocol": "version=2"})
+                response = self.conn.getresponse()
+                data = response.read(64 * 1024)
+            except KEEPALIVE_RETRY:
+                self.drop()
+                if kept and attempt == 0:
+                    continue
+                return None
+            except (OSError, HTTPException, ValueError):
+                self.drop()
+                return None
+            self.used = time.monotonic()
+            if response.will_close:
+                self.drop()
+            if response.status != 200:
+                return None
+            found = re.search(rb"^[0-9a-f]{4}([0-9a-f]{40}) refs/heads/main$", data, re.M)
+            return found.group(1).decode() if found else None
+        return None
+
+
 def fast_patch_runs(state: Path, commit: str, since: float) -> list[dict]:
     """fast-patch's glaeda run lines for COMMIT written at or after SINCE (epoch), oldest first."""
     try:
@@ -33252,8 +34400,10 @@ class MainWatch:
 
     def __init__(self, program: str, state: Path | None = None, runner: Callable = subprocess.run,
                  spawn: Callable = spawn_detached, clock: Callable[[], float] = time.time,
-                 resolve: Callable[[], str | None] | None = None):
+                 resolve: Callable[[], str | None] | None = None, refs: Callable[[], str | None] | None = None):
         self.program, self.state = program, state or fast_patch_state()
+        self.refs = refs  # main's tip on a kept connection (MainRefs.tip), else None: the ls-remote alone
+        self.failing = False  # the last read found no tip (logged once a streak, not every read)
         self.resolve = resolve  # main's copy of the program, read again at each run (None: PROGRAM as given)
         self.runner, self.spawn, self.clock = runner, spawn, clock
         self.every = MAIN_WATCH_EVERY
@@ -33274,10 +34424,16 @@ class MainWatch:
 
     def step(self) -> str | None:
         """One read of main and what it led to; the delay before the next is self.every."""
-        tip = main_tip(self.runner)
+        tip = (self.refs() if self.refs else None) or main_tip(self.runner)
         if tip is None:
             self.every = min(MAIN_WATCH_MAX_EVERY, self.every * 2)
+            if not self.failing:  # a watch that cannot read main is a lane VM waiting on the timer: say so
+                log({"event": "main-watch-read-failed", "nextS": self.every})
+            self.failing = True
             return None
+        if self.failing:
+            log({"event": "main-watch-read-ok"})
+        self.failing = False
         self.every = MAIN_WATCH_EVERY
         now = self.clock()
         seen_at = self.seen.setdefault(tip, now)
@@ -33319,7 +34475,7 @@ def start_main_watch() -> MainWatch | None:
     if program is None:
         return None
     shared = os.fspath(FAST_PATCH_CHECKOUT / "tools/fast-patch")
-    watch = MainWatch(program, resolve=main_fast_patch if program == shared else None)
+    watch = MainWatch(program, resolve=main_fast_patch if program == shared else None, refs=MainRefs().tip)
     threading.Thread(target=watch.run, name="glaeda-gh-main-watch", daemon=True).start()
     return watch
 
@@ -33378,8 +34534,9 @@ def serve_daemon(foreground_ok: bool, cleanup: contextlib.ExitStack) -> int:
         log({"event": "reexec", **({"why": due} if due != "reexec" else {}),
              **({"from": where} if where else {}),
              **({"handedJudgments": handed} if handed else {}),
-             **({"sinceWakeS": round(time.monotonic() - woke, 2)} if woke is not None else {})})
-        exec_serve([sys.executable, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok else []))
+             **({"sinceWakeS": round(time.monotonic() - woke, 2)} if woke is not None else {}),
+             **wake.compiled(PRECOMPILE_WAIT)})
+        exec_serve(serve_argv(me, foreground_ok))
 
     stop_forwards = threading.Event()
     forwarder = threading.Thread(target=land_forward_loop, args=(daemon, stop_forwards),
@@ -33417,7 +34574,7 @@ def serve_daemon(foreground_ok: bool, cleanup: contextlib.ExitStack) -> int:
             if daemon.valve_due is not None:
                 # the stale valve (Daemon.stale_valve): a fresh daemon, the way an update starts one
                 daemon.restart_self()
-                exec_serve([sys.executable, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok else []))
+                exec_serve(serve_argv(me, foreground_ok))
             changed = script_changed(me, seen)
             if changed:
                 daemon.script_cut = False  # serve has seen it: the ticks a held or deferred re-exec runs are whole
@@ -33453,7 +34610,7 @@ def serve_daemon(foreground_ok: bool, cleanup: contextlib.ExitStack) -> int:
                 # this daemon still polls, but its lock is on a file nobody can see, so every client reads
                 # "not running" and restart's start is a no-op on the active unit. Start over on the new path.
                 log({"event": "reexec", "why": "daemon.lock was removed or replaced"})
-                exec_serve([sys.executable, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok else []))
+                exec_serve(serve_argv(me, foreground_ok))
         except OSError:
             pass
 
@@ -33471,18 +34628,31 @@ def lock_replaced(lock: Any) -> bool:
     return (here.st_dev, here.st_ino) != (mine.st_dev, mine.st_ino)
 
 
-SYSTEMD_UNIT = "glaeda-gh.service"
+# The unit's name since 2026-11-30 (Leo: "we can start transitioning to cmux-aliased names and whatnot"); its file
+# names the old one as Alias=, so systemctl resolves either. A host glaeda-mini-setup has not migrated yet still has
+# only the old unit, and the cgroup there carries the old name.
+SYSTEMD_UNIT = "cmux-gh.service"
+LEGACY_SYSTEMD_UNIT = "glaeda-gh.service"
+
+
+def systemd_unit() -> str:
+    """The name to ask systemctl by: the cmux-* unit when it is installed (either name reaches it then), else the
+    old one."""
+    units = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+    return SYSTEMD_UNIT if (units / SYSTEMD_UNIT).exists() or not (units / LEGACY_SYSTEMD_UNIT).exists() \
+        else LEGACY_SYSTEMD_UNIT
 
 
 def under_service() -> bool:
     """Whether this process is the service manager's glaeda-gh (launchd names its job in
-    XPC_SERVICE_NAME; systemd puts its unit in the process's cgroup)."""
+    XPC_SERVICE_NAME; systemd puts its unit in the process's cgroup, under either name)."""
     if os.environ.get("XPC_SERVICE_NAME") == LAUNCH_LABEL:
         return True
     try:
-        return SYSTEMD_UNIT in Path("/proc/self/cgroup").read_text()
+        cgroup = Path("/proc/self/cgroup").read_text()
     except OSError:
         return False
+    return SYSTEMD_UNIT in cgroup or LEGACY_SYSTEMD_UNIT in cgroup
 
 
 def service_loaded() -> bool:
@@ -33515,8 +34685,9 @@ def service_probed() -> bool:
                 return True
         return False
     else:
-        probes = [["systemctl", "--user", "--quiet", "is-enabled", SYSTEMD_UNIT],
-                  ["systemctl", "--user", "--quiet", "is-active", SYSTEMD_UNIT]]
+        unit = systemd_unit()
+        probes = [["systemctl", "--user", "--quiet", "is-enabled", unit],
+                  ["systemctl", "--user", "--quiet", "is-active", unit]]
     for probe in probes:
         try:
             if run_bounded(probe, 10).returncode == 0:
@@ -33528,7 +34699,7 @@ def service_probed() -> bool:
 
 def serve_refusal() -> str:
     where = (f"the LaunchAgent {LAUNCH_LABEL} is loaded" if sys.platform == "darwin"
-             else f"the systemd user unit {SYSTEMD_UNIT} is enabled")
+             else f"the systemd user unit {systemd_unit()} is enabled")
     return (f"serve: refusing to start: {where}, and it runs the daemon. A serve started from a shell only "
             "waits for its lock, or takes it and stops every session's waits when it hangs or its shell goes "
             "away (10-20). Do not run serve yourself. If the daemon is down or hung: "
@@ -33614,9 +34785,10 @@ def start_hint(restart: bool = False, domain: str | None = None) -> str:
         return (f"launchctl kickstart gui/$(id -u)/{LAUNCH_LABEL} (if launchctl cannot find the service, load it: "
                 f"launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{LAUNCH_LABEL}.plist). "
                 f"{LAUNCHCTL_ERROR_5}. Its log is ~/Library/Logs/glaeda-gh.err")
+    unit = systemd_unit().removesuffix(".service")
     if restart:
-        return "systemctl --user restart glaeda-gh"
-    return "systemctl --user start glaeda-gh (systemctl --user status glaeda-gh says why it stopped)"
+        return f"systemctl --user restart {unit}"
+    return f"systemctl --user start {unit} (systemctl --user status {unit} says why it stopped)"
 
 
 # Every client message names this one command, never launchctl or systemctl: on 10-20 about ten
@@ -33720,7 +34892,7 @@ def unit_active_for() -> tuple[float, int] | None:
     if sys.platform == "darwin":
         return None
     try:
-        result = run_bounded(["systemctl", "--user", "show", SYSTEMD_UNIT, "-p", "ActiveState",
+        result = run_bounded(["systemctl", "--user", "show", systemd_unit(), "-p", "ActiveState",
                               "-p", "ActiveEnterTimestampMonotonic", "-p", "MainPID"], SUBPROCESS_DEADLINE)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -34167,6 +35339,86 @@ def straggler_of(c: dict, data: dict, now: float, bound: float = STRAGGLER_AFTER
             "required": check_required(c, data), "jobId": c.get("jobId")}
 
 
+# --until landable (2026-12-01). Five waiting cmux heads each carried 226 to 737 check contexts with 0 required and 0
+# failed, and `wait --until done` never ended because a few advisory checks sat queued with no runner or were cancelled
+# by a second event at the same head: `warn` (Familiar intent review warning (advisory)), `PR checks (advisory)`,
+# `risk evidence`. One wait ended at its 3300 s ceiling with 232 passed, 0 failed, 3 pending. Leo asked why a one-line
+# change (a dot) waited that long. land_judge already lets such a check go
+# (engine.py ADVISORY_WORKFLOW, advisory_unfinished: "non-required checks never block"), so a done wait held the agent
+# for checks the land never reads. landable is done without them: a check is advisory when nothing requires it and its
+# name or workflow says so (the same pattern as land_judge's), and an advisory check that is unfinished or cancelled
+# is left out and named; every other check is judged as done judges it, so a compile or test check still pending
+# holds the wait as before, and a red still fails it.
+LANDABLE_ADVISORY = re.compile(r"\badvisory\)\s*$|(?:^|/)\s*risk (?:tier|evidence)\s*(?:\(Actions run \d+\))?\s*$",
+                               re.IGNORECASE)
+
+
+def advisory_check(c: dict, data: dict) -> bool:
+    """Whether the check C of DATA is advisory: nothing requires it, and its name or workflow ends "(advisory)" or is
+    the risk tier's evidence (land_judge's ADVISORY_WORKFLOW)."""
+    if check_required(c, data):
+        return False
+    return any(isinstance(said, str) and LANDABLE_ADVISORY.search(said) for said in (c.get("name"), c.get("workflow")))
+
+
+def landable_cut(data: dict, now: float) -> dict:
+    """DATA without its advisory checks that are unfinished or cancelled, which are kept as notWaited (their names),
+    and without its advisory queued stragglers at once (no 30-minute bound): what a landable wait judges as done. A
+    rollup past one page has its counts lowered by what was cut, as straggler_cut does."""
+    if data.get("notWaited") is not None:
+        return data
+    def idle(c: dict) -> bool:
+        return c.get("status") != "COMPLETED" or str(c.get("conclusion") or "").upper() in {"CANCELLED", "STALE"}
+    checks = data.get("checks") or []
+    cut_shown = [c for c in checks if advisory_check(c, data) and idle(c)]
+    ids = {id(c) for c in cut_shown}
+    out = {**data, "checks": [c for c in checks if id(c) not in ids],
+           "notWaited": [str(c.get("name") or "?") for c in cut_shown]}
+    # queued advisory runs past page 1 (the queued list straggler_pass reads, its jobs naming their workflow)
+    jobs = data.get("queuedJobs") or {}
+    shown_jobs = {c.get("jobId") for c in checks}
+    past = []
+    for c in data.get("queuedRuns") or []:
+        if not isinstance(c, dict) or c.get("jobId") in shown_jobs:
+            continue
+        job = jobs.get(str(c.get("jobId"))) if isinstance(jobs, dict) else None
+        named = str((job or {}).get("workflow") or "")
+        probe = {**c, "workflow": c.get("workflow") or ("" if ";" in named else named)}
+        if advisory_check(probe, data):
+            past.append(probe)
+    out["notWaitedWorkflows"] = sorted({str(c.get("workflow")) for c in [*cut_shown, *past] if c.get("workflow")})
+    if past:
+        gone = {c.get("jobId") for c in past}
+        out["queuedRuns"] = [c for c in data.get("queuedRuns") or [] if c.get("jobId") not in gone]
+        out["notWaited"] += [str(c.get("name") or "?") for c in past]
+    if data.get("checksTruncated") and isinstance(data.get("checkCounts"), dict) and (past or cut_shown):
+        counts = data["checkCounts"]
+        runs = dict(counts.get("runs") or {})
+        for c in [*cut_shown, *past]:
+            state = "QUEUED" if c.get("status") == "QUEUED" else (
+                "IN_PROGRESS" if c.get("status") != "COMPLETED" else str(c.get("conclusion") or "").upper())
+            if runs.get(state):
+                runs[state] -= 1
+        out["checkCounts"] = {**counts, "runs": runs}
+        out["queuedRunsCount"] = counts_print(out) if data.get("queuedRunsCount") == counts_print(data) \
+            else data.get("queuedRunsCount")
+        if data.get("checkState") not in {"FAILURE", "ERROR"} or not any(
+                n for state, n in [*runs.items(), *(counts.get("statuses") or {}).items()] if state in COUNT_BAD):
+            pending = any(n for state, n in [*runs.items(), *(counts.get("statuses") or {}).items()]
+                          if state in COUNT_PENDING)
+            out["checkState"] = "PENDING" if pending else "SUCCESS"
+    return out
+
+
+def landable_runs(names: list[str], cut: dict) -> list[str]:
+    """NAMES, a head's unfinished Actions runs, less those of an advisory workflow, and those of a workflow whose
+    unfinished checks were all left out by landable_cut (CUT): its notWaitedWorkflows with none of its checks still
+    unfinished in CUT."""
+    still = {str(c.get("workflow") or "") for c in cut.get("checks") or [] if c.get("status") != "COMPLETED"}
+    gone = set(cut.get("notWaitedWorkflows") or []) - still
+    return [n for n in names if not LANDABLE_ADVISORY.search(n) and n not in gone]
+
+
 def straggler_cut(data: dict, now: float, bound: float = STRAGGLER_AFTER) -> dict | None:
     """DATA without its stragglers, when every unfinished context is one that nothing requires (straggler_of): the
     head as if they were not there, for check_verdict to judge as before (its "stragglers" name them). None when any
@@ -34282,7 +35534,7 @@ head_runs_get = straggler_get  # head_runs_unfinished's reader outside the daemo
 
 
 def straggler_pass(key: str, data: dict, now: float, get: Callable[[str, list[str]], dict] | None = None,
-                   bound: float = STRAGGLER_AFTER) -> dict:
+                   bound: float = STRAGGLER_AFTER, read_bound: float | None = None) -> dict:
     """DATA with what is known of its queued check runs (queuedRuns, queuedRunsCount, queuedJobs), reading only what
     straggler_wants names and only as often as STRAGGLER_REREAD allows: one `commits/SHA/check-runs?status=queued`
     (sized by the queued runs, not by the head's checks) and one `actions/jobs/ID` per queued run past BOUND."""
@@ -34298,7 +35550,8 @@ def straggler_pass(key: str, data: dict, now: float, get: Callable[[str, list[st
     merged = {**data, "queuedJobs": jobs}
     if isinstance(store.get("runs"), list):
         merged.update(queuedRuns=store["runs"], queuedRunsCount=store.get("count", -1), queuedRunsAt=store.get("at"))
-    want_list, want_jobs = straggler_wants(merged, now, bound)
+    # READ_BOUND (a landable wait: 0) reads a queued run's job sooner, for its workflow's name; the notices keep BOUND
+    want_list, want_jobs = straggler_wants(merged, now, bound if read_bound is None else min(bound, read_bound))
     count = counts_print(data)
     age = now - num(store.get("at"))
     if want_list:
@@ -34740,6 +35993,8 @@ def check_verdict(data: dict, until: str = "green", now: float | None = None,
     (straggler_cut): they are still queued, and run if a runner comes, so the head is not done (hq#13438, hq#13202:
     the cut used to judge the head without them and said success while 7 and 8 of 13 checks were queued)."""
     now = time.time() if now is None else now
+    if until == "landable":
+        return check_verdict(landable_cut(data, now), "done", now, grace, settle)
     if until == "done":
         cut = straggler_cut(data, now)
         if cut is not None:
@@ -35218,6 +36473,11 @@ def summary(key: str, entry: dict | None, until: str = "done", grace: float = RE
         if until in ("done", "merged"):
             cut = straggler_cut(data, now)
             lines += straggler_lines(cut if cut is not None else data, now)
+        if until == "landable":
+            left_out = landable_cut(data, now).get("notWaited") or []
+            if left_out:
+                lines.append(f"  not waited for (advisory, nothing requires them; land-judge does not wait for them "
+                             f"either): {', '.join(sorted(set(left_out)))}")
         # Required checks first, then real failures before cancelled ones: the capped list leads with what to fix.
         own_failed, inherited_failed = split_inherited(data, groups["failed"], now)
         bad = sorted(own_failed, key=lambda c: (marked and not c.get("required"),
@@ -36742,7 +38002,8 @@ def run_unconfirmed(entry: dict | None, since: float, now: float) -> bool:
 # merged (wait_until_chosen) and says it chose that; the land's own stop turns it back into the green wait it would have
 # been (wait_land_ended), so it never outlives the land.
 WAIT_OPEN_PASS = {"green": ("green", "checks passed"), "required": ("green", "required checks passed"),
-                  "done": ("done", "every check finished and passed")}
+                  "done": ("done", "every check finished and passed"),
+                  "landable": ("landable", "every check that can block finished and passed")}
 LAND_WAIT_ACTIVE = frozenset(LAND_STATES) - {"merged", "stopped", "cancelled"}  # a forwarded one runs on its executor
 
 
@@ -36853,17 +38114,19 @@ def wait_step(req: dict, now: float, get: Callable[[str, list[str]], dict] | Non
             req.pop("unseenSince", None)  # the head caught up: a later push counts as pending again
             req.pop("shaHere", None)
     settle = float(req.get("settle", SETTLE_GRACE))
-    if usable and kind == "pr" and until == "done" and data.get("state") == "OPEN":
+    if usable and kind == "pr" and until in ("done", "landable") and data.get("state") == "OPEN":
         try:
             # the queued runs a done wait may end without (straggler_cut), read only once nothing else is unfinished
-            data = straggler_pass(key, data, now, get)
+            data = straggler_pass(key, data, now, get, read_bound=0 if until == "landable" else None)
             entry = {**entry, "data": data}
         except Exception as error:  # noqa: BLE001  a straggler read never stops the wait
             log({"event": "straggler-pass-failed", "key": key, "error": describe(error)})
     result = (verdict(kind, data, until, sha, (entry or {}).get("jobs"), time.time(), grace, f"{owner}/{repo}", settle)
               if usable else None)
-    if result == EXIT_OK and kind == "pr" and until in ("done", "green") and data.get("state") == "OPEN":
+    if result == EXIT_OK and kind == "pr" and until in ("done", "green", "landable") and data.get("state") == "OPEN":
         runs = head_runs_unfinished(key, data, now, get)
+        if runs and until == "landable":
+            runs = landable_runs(runs, landable_cut(data, now))
         if runs is None:
             req["runsUnread"] = True  # held; at the deadline, inconclusive
             result = None
@@ -37688,6 +38951,47 @@ def land_row_wait_refusal(key: str, row: dict, timeout: float, as_json: bool) ->
 LAND_ROW_WAIT_POLL = 1.0  # a local file read, as cmd_land's own wait
 
 
+# LAND_REQUEST_ROW_WAIT: `cmux-gh land R#N; cmux-gh wait R#N` (or the land in one background task and the wait in the
+# next) starts the wait before the daemon has applied the request: `land` writes requests/ and returns ("a request in
+# requests/, not a row yet"), so land_row_watched_here finds no row and the wait becomes an ordinary GitHub watcher.
+# It leaves no land/waiters marker, so the queue's own "merged at SHA" notice also reaches the session: one outcome
+# told twice. One lane VM, 24 h to 2026-11-29 02Z: 11 of 117 `wait` ends on a PR repeated a land notice for the same
+# PR within the hour, 3 of them this land-then-wait sequence (goal wakes-per-landed-pr; Leo: "not getting swamped by
+# our own wake-ups, our own tool calls"). Now a new `wait pr` that finds no row but this host's own unapplied land
+# request for the PR waits up to LAND_REQUEST_ROW_WAIT for the daemon to apply it, then takes the row wait
+# (LAND_ROW_WAIT, LAND_MERGED_WAITER_QUIET). A request not applied in time, or no daemon, waits as before.
+# Detector: test-glaeda-gh-wait-land-row.py test_a_wait_right_after_its_land_request_waits_on_the_row_it_becomes.
+LAND_REQUEST_ROW_WAIT = 120.0  # the daemon applies requests/ every tick (TICK); a slow tick's reads run to TICK_BUDGET
+
+
+def land_request_pending_here(key: str) -> bool:
+    """True when requests/ holds a land request for KEY the daemon has not applied yet. A local read only."""
+    d = LandQueue.requests_dir()
+    if not d.is_dir():
+        return False
+    for p in d.glob("*.json"):
+        req = read_json(p)
+        if isinstance(req, dict) and req.get("op") == "land" and req.get("key") == key:
+            return True
+    return False
+
+
+def land_row_after_request(key: str, sha: str | None, leash: "Leash",
+                           sleep: Callable[[float], None] = time.sleep) -> dict | None:
+    """KEY's active row once the daemon applies this host's pending land request for it (LAND_REQUEST_ROW_WAIT), else
+    None: no request pending, no daemon, or not applied within the bound or the wait's own deadline."""
+    if not land_request_pending_here(key) or not daemon_running():
+        return None
+    end = time.monotonic() + min(LAND_REQUEST_ROW_WAIT, max(0.0, leash.left()))
+    while True:
+        row = land_row_watched_here(key, sha)
+        if row is not None:
+            return row
+        if not land_request_pending_here(key) or time.monotonic() >= end:
+            return None
+        sleep(LAND_ROW_WAIT_POLL)
+
+
 # LAND_MERGED_WAITER_QUIET: a session that queues a land and then runs `wait pr R#N` on it in the background was woken
 # twice by one merge: the land daemon's "merged at SHA" notice, and its own background command ending on the same row
 # a second later. gcp-agent-lane-5, 2026-11-26 09Z..11-27 09Z: 185 of 430 `wait pr` calls overlapped an active land
@@ -37697,7 +39001,13 @@ LAND_ROW_WAIT_POLL = 1.0  # a local file read, as cmd_land's own wait
 # whose own waiter is still running, or ended on this merge within LAND_WAITER_GRACE: the waiter's exit carries the
 # merge line. Stops, a judge's escalation, a waiter of another session, or no waiter: unchanged. Detector:
 # test-glaeda-gh-wait-land-row.py test_a_merge_the_requesters_own_waiter_reports_sends_no_second_wake.
-LAND_WAITER_GRACE = 120.0
+#
+# LAND_MERGED_WAITER_QUIET_ANY_MERGE: the quiet first held only for this queue's own merge. A merge read from the
+# cache (a hand merge, another host's queue) still sent its fyi to a requester whose waiter had already ended on it,
+# and the inbox flush woke that session minutes later for a merge it had acted on: one lane host, 2026-11-28 18Z..
+# 11-29 06Z, 62 of 281 merged wakes ran no tool call. The cache read lags the waiter by minutes, so the grace is
+# 15 min. Detector: test-glaeda-gh-wait-land-row.py test_a_cache_read_merge_the_requesters_waiter_reported_is_quiet.
+LAND_WAITER_GRACE = 900.0
 
 # LAND_MERGED_FORWARDED_ONCE: a row forwarded to the controller is merged there, and that queue's own "merged at SHA"
 # notice reaches the requester. The forwarding lane host's follower then read the merge from its cache and sent a
@@ -41437,6 +42747,8 @@ GH_CACHE_KEEP = 600.0  # stored answers older than this are deleted
 GH_CACHE_PRUNE_EVERY = 60.0
 GH_CACHE_DRAIN = 3.0  # after a fill is killed, how long its pipes are read before they are dropped
 GH_CACHE_FILL_DEADLINE = 600.0
+GH_CACHE_WRITE_DEADLINE = 300.0  # a tool's write (no terminal) gh_cache_child runs: stopped past this (write_deadline)
+WRITE_DEADLINE_ENV = "GLAEDA_GH_WRITE_DEADLINE"
 GH_CACHE_LOCK_KEEP = 3600.0  # a fill lock file is removed this long after its last use  # a filling gh still running after this is killed with its process group
 GH_CACHE_DEBUG_ENV = ("GH_DEBUG", "DEBUG")  # gh prints request headers under these: never stored
 # What changes the bytes gh prints for the same arguments: colour, a forced tty, the markdown style,
@@ -42636,17 +43948,43 @@ def gh_cache_child(real: str, args: list[str], capture: bool, deadline: float | 
                     proc.communicate(timeout=GH_CACHE_DRAIN)
                 return 124, b"", f"glaeda-gh: gh ran past {int(deadline or 0)} s and was stopped\n".encode()
             return proc.returncode, out, err
+    # A write with no terminal on either end is a tool's, and gets GH_CACHE_WRITE_DEADLINE: gh has no overall
+    # deadline of its own, so one whose answer stopped mid-stream waited here, and held its caller, for good
+    # (cosmic-gray, 2026-12-01: three `gh api -X PATCH` pr-owner comment edits 6 h old). A person's write at a
+    # terminal (a prompt, an editor) keeps no bound.
+    bound = None if sys.stdin.isatty() or sys.stdout.isatty() else write_deadline()
     with subprocess.Popen([real, *args], env=env) as proc:
         # Set only after the fork: a disposition of SIG_IGN would survive gh's exec, and ^C would
         # then not stop a write it stops without the broker.
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         forward = signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
         try:
-            code = proc.wait()
+            try:
+                code = proc.wait(timeout=bound)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=GH_CACHE_DRAIN)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                print(f"glaeda-gh: gh {' '.join(args[:2])} ran past {bound:g} s with no answer and was stopped; "
+                      f"whether GitHub applied it is unknown: read it back before sending it again "
+                      f"({WRITE_DEADLINE_ENV} sets the bound)", file=sys.stderr)
+                return 124, b"", b""
         finally:
             signal.signal(signal.SIGTERM, forward)
             signal.signal(signal.SIGINT, previous)
     return (128 - code if code < 0 else code), b"", b""
+
+
+def write_deadline() -> float:
+    """The bound on a tool's write gh_cache_child runs: WRITE_DEADLINE_ENV seconds, else GH_CACHE_WRITE_DEADLINE."""
+    with contextlib.suppress(ValueError, TypeError):
+        named = float(os.environ.get(WRITE_DEADLINE_ENV) or "")
+        if named > 0 and math.isfinite(named):
+            return named
+    return GH_CACHE_WRITE_DEADLINE
 
 
 @contextlib.contextmanager
@@ -44354,8 +45692,9 @@ def restart_service(hung: bool) -> tuple[bool, str]:
     """Restart (hung) or start the service once. (started, what was run)."""
     if sys.platform != "darwin":
         # a unit that hit its start limit refuses start and restart until this
-        run_bounded(["systemctl", "--user", "reset-failed", SYSTEMD_UNIT], SUBPROCESS_DEADLINE)
-        argv = ["systemctl", "--user", "restart" if hung else "start", SYSTEMD_UNIT]
+        unit = systemd_unit()
+        run_bounded(["systemctl", "--user", "reset-failed", unit], SUBPROCESS_DEADLINE)
+        argv = ["systemctl", "--user", "restart" if hung else "start", unit]
         result = run_bounded(argv, SUBPROCESS_DEADLINE)
         return result.returncode == 0, typed_line(argv)
     domain = launchd_domain()
@@ -46210,6 +47549,7 @@ class Parser(argparse.ArgumentParser):
 CHOICE_SYNONYMS = {
     "done": ("checks-done", "checks", "complete", "completed", "finished", "finish", "all-done", "settled",
              "terminal", "ended", "end", "over", "checks-finished", "checks-complete", "ci-done"),
+    "landable": ("land-ready", "can-land", "landable-checks"),  # no merge- words: `merg` stays `merged`
     "green": ("pass", "passed", "passing", "passes", "success", "succeeded", "successful", "ok", "okay",
               "all-green", "checks-green", "checks-pass", "checks-passed", "ci-green", "good"),
     "required": ("req", "required-checks", "requires", "require", "must", "needed", "mandatory",
@@ -46623,6 +47963,8 @@ def parser() -> argparse.ArgumentParser:
     sv = sub.add_parser("serve", help="run the daemon (the only process that polls GitHub); launchd or systemd runs it")
     sv.add_argument("--foreground-ok", action="store_true",
                     help="start even though the LaunchAgent or systemd unit is loaded (debugging only)")
+    pc = sub.add_parser("precompile", help="cache FILE's code object (default: this file), as a swap's re-exec loads it")
+    pc.add_argument("files", nargs="*", metavar="FILE")
     for name in ("status", "wait"):
         s = sub.add_parser(name)
         s.add_argument("kind", choices=WAIT_KINDS if name == "wait" else STATUS_KINDS)
@@ -46650,14 +47992,16 @@ def parser() -> argparse.ArgumentParser:
                             "by default the summary counts the superseded ones and lists 10 failures")
         if name == "wait":
             until = s.add_mutually_exclusive_group()
-            until.add_argument("--until", choices=("green", "done", "required", "merged"), default=None,
+            until.add_argument("--until", choices=("green", "done", "landable", "required", "merged"), default=None,
                            help="PRs: green (every check passes; fail fast), done (every check finished), "
+                                "landable (done, except that advisory checks nothing requires, unfinished or "
+                                "cancelled, are not waited for and are named), "
                                 "required (only the checks GitHub requires decide; fail fast) or merged; "
                                 "default green, or merged while glaeda land holds a request for the PR (said on "
                                 "stderr; the land's own stop turns it back to green); "
                                 "all but merged exit 4 once the PR conflicts with its base. A synonym or a typo "
                                 "of one (checks-done, passed, merge) runs as it, said on stderr")
-            for word in ("green", "done", "required", "merged"):
+            for word in ("green", "done", "landable", "required", "merged"):
                 until.add_argument(f"--{word}", dest="until", action=ShorthandFlag, nargs=0, const=word,
                                    canonical="`--until {}`", help=f"the same as --until {word}")
             s.add_argument("--timeout", "--wait", dest="timeout", type=seconds, default=WAIT_DEFAULT_TIMEOUT,
@@ -47875,6 +49219,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.foreground_ok and not under_service() and service_loaded():
                 raise WatchError(serve_refusal())
             return serve(args.foreground_ok)
+        if args.command == "precompile":
+            return cmd_precompile(args.files)
         if args.command == "budget":
             return cmd_budget(args.json, fleet=not args.local)
         if args.command == "read":
@@ -48017,6 +49363,8 @@ def main(argv: list[str] | None = None) -> int:
             pr_key = parse_key("pr", args.target)
             leash = Leash(args.timeout, args.max)
             row = land_row_watched_here(pr_key, args.sha)
+            if row is None and args.until in (None, "merged"):
+                row = land_row_after_request(pr_key, args.sha, leash)  # LAND_REQUEST_ROW_WAIT
             if row is not None and args.until in (None, "merged"):
                 code = land_row_wait(pr_key, row, leash, args.json)
                 if code is not None:
@@ -48113,6 +49461,100 @@ def exec_from_bytecode() -> None:
             os.execve(again[0], again, {**os.environ, PYC_ENV: "1"})
         except OSError:
             pass  # runs on from source, as before
+
+
+# A swap's re-exec (serve's exec_serve) ran `python3 glaeda-gh serve`, which compiles this 3 MB file from source:
+# 5.6 s timed on a lane VM (3.3 s on a 32-core host, against 0.02 s to load the same code object), between the old
+# image's last tick and the new one's first, and the last part of glaeda's merge-to-live above 10 s there (glaeda#3230).
+# Python never caches a __main__ script's bytecode, and SELF_LOADER's cache beside the file is keyed by mtime and size
+# (a swap changes both). So the re-exec runs CODE_LOADER: the code object cached under CODE_CACHE, keyed by the
+# file's sha256 and the interpreter's magic number, compiled (and written) only on a miss. The compile itself moves
+# ahead of the re-exec: ScriptWake starts a child compiling the new bytes the moment it sees them (precompile_argv),
+# while the old image keeps serving, and the re-exec waits for that child (up to PRECOMPILE_WAIT; past it, the new
+# image compiles on a miss as before). A swapper runs `glaeda-gh precompile FILE` on the bytes before it swaps them.
+# A rollback to bytes run before, and every re-exec onto the same bytes (the stale valve, a replaced lock), load too.
+CODE_CACHE_ENV = "GLAEDA_GH_CODE_CACHE"
+CODE_CACHE_KEEP = 4  # code objects kept (~3.4 MB each): the running bytes, a rollback's, one being swapped in
+PRECOMPILE_WAIT = 60.0  # seconds a re-exec waits for ScriptWake's compile of the new bytes (it takes 3-6 s)
+_CODE_FETCH = (
+    '_b=open(_p,"rb").read()\n'
+    '_f=os.path.join(os.environ.get("GLAEDA_GH_CODE_CACHE") or os.path.expanduser("~/.cache/gh-quota/code"),'
+    'hashlib.sha256(_b).hexdigest()+"-"+_u.MAGIC_NUMBER.hex()+".code")\n'
+    'try:\n'
+    ' with open(_f,"rb") as _h:_c=_ma.loads(_h.read())\n'
+    'except Exception:\n'
+    ' _c=compile(_b,_p,"exec",dont_inherit=True)\n'
+    ' try:\n'
+    '  os.makedirs(os.path.dirname(_f),exist_ok=True);_t="%s.%d.tmp"%(_f,os.getpid())\n'
+    '  with open(_t,"wb") as _h:_h.write(_ma.dumps(_c))\n'
+    '  os.replace(_t,_f)\n'
+    ' except OSError:pass\n')
+_CODE_IMPORTS = 'import sys,os,hashlib,marshal as _ma,importlib.util as _u\n'
+CODE_LOADER = _CODE_IMPORTS + '_p=__file__=sys.argv[0]=sys.argv.pop(1)\n' + _CODE_FETCH + 'exec(_c)\n'
+PRECOMPILE_LOADER = _CODE_IMPORTS + '_p=sys.argv[1]\n' + _CODE_FETCH
+
+
+def code_cache_dir(env=None) -> Path:
+    env = os.environ if env is None else env
+    return Path(env.get(CODE_CACHE_ENV) or os.path.join(env.get("HOME") or os.path.expanduser("~"),
+                                                          ".cache/gh-quota/code"))
+
+
+def code_cache_file(data: bytes, env=None) -> Path:
+    """Where CODE_LOADER finds the code object of a script whose bytes are DATA."""
+    return code_cache_dir(env) / f"{hashlib.sha256(data).hexdigest()}-{importlib.util.MAGIC_NUMBER.hex()}.code"
+
+
+def serve_argv(me: Path, foreground_ok: bool) -> list[str]:
+    """serve's re-exec: ME run again through CODE_LOADER, from its cached code object when there is one."""
+    return [sys.executable, "-I", "-c", CODE_LOADER, os.fspath(me), "serve"] + (["--foreground-ok"] if foreground_ok
+                                                                                else [])
+
+
+def precompile_argv(path: Path) -> list[str]:
+    """A child that compiles PATH into CODE_CACHE (nothing on a hit) without loading this program first."""
+    return [sys.executable, "-I", "-c", PRECOMPILE_LOADER, os.fspath(path)]
+
+
+def prune_code_cache(keep: int = CODE_CACHE_KEEP, env=None) -> int:
+    """Drop all but the KEEP newest code objects, and temp files a killed compile left; the count removed."""
+    here = code_cache_dir(env)
+    try:
+        found = sorted(here.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return 0
+    codes = [p for p in found if p.name.endswith(".code")]
+    stale = [p for p in found if p.name.endswith(".tmp") and time.time() - p.stat().st_mtime > 600]
+    removed = 0
+    for path in codes[keep:] + stale:
+        with contextlib.suppress(OSError):
+            path.unlink()
+            removed += 1
+    return removed
+
+
+def precompile(path: Path, env=None) -> tuple[Path, bool]:
+    """PATH's code object in CODE_CACHE: (its file, whether this call compiled it)."""
+    data = Path(path).read_bytes()
+    target = code_cache_file(data, env)
+    if target.is_file():
+        os.utime(target)  # the newest stays past prune_code_cache
+        return target, False
+    code = compile(data, os.fspath(Path(path).resolve()), "exec", dont_inherit=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    temp.write_bytes(marshal.dumps(code))
+    os.replace(temp, target)
+    prune_code_cache(env=env)
+    return target, True
+
+
+def cmd_precompile(files: list[str]) -> int:
+    for name in files or [__file__]:
+        started = time.monotonic()
+        target, compiled = precompile(Path(name))
+        print(f"{name}: {'compiled' if compiled else 'cached'} in {time.monotonic() - started:.2f} s -> {target}")
+    return 0
 
 
 if __name__ == "__main__":
